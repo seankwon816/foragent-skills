@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync } from 'node:fs';
+import { lstatSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -53,4 +53,54 @@ test('publication rules flag product claims and preserve valid examples', () => 
     assert.throws(() => checkCopy(text, 'sample'), assert.AssertionError);
   }
   checkCopy('Call @12 on ForAgent. See /pricing or /manual. Use the agent-to-agent plugin.', 'sample');
+});
+
+const directoryPlugin = join(root, 'claude-directory-plugin');
+const directorySkills = ['foragent-call', 'agent-to-agent', 'agent-file-transfer'];
+const copies = ['assets/icon.png', 'LICENSE', ...directorySkills.map(name => `skills/${name}/SKILL.md`)];
+const manifestPath = '.claude-plugin/plugin.json';
+
+test('directory submission contains only the reviewed regular files and folders', () => {
+  const expectedFiles = [manifestPath, 'README.md', ...copies];
+  function checkDirectory(prefix) {
+    const paths = expectedFiles.filter(path => path.startsWith(prefix)).map(path => path.slice(prefix.length));
+    const names = [...new Set(paths.map(path => path.split('/')[0]))].sort();
+    const entries = readdirSync(join(directoryPlugin, prefix), { withFileTypes: true });
+    assert.deepEqual(entries.map(entry => entry.name).sort(), names, prefix);
+    for (const entry of entries) {
+      const path = prefix + entry.name;
+      if (expectedFiles.includes(path)) {
+        assert.ok(entry.isFile(), path);
+      } else {
+        assert.ok(entry.isDirectory(), path);
+        checkDirectory(path + '/');
+      }
+    }
+  }
+  assert.ok(lstatSync(directoryPlugin).isDirectory(), 'Expected a real submission folder');
+  checkDirectory('');
+});
+
+test('directory manifest uses approved metadata and only the hosted HTTP server', () => {
+  const original = JSON.parse(readFileSync(join(root, manifestPath), 'utf8'));
+  const raw = readFileSync(join(directoryPlugin, manifestPath), 'utf8');
+  const manifest = JSON.parse(raw);
+  const metadata = ['name', 'displayName', 'description', 'author', 'homepage', 'repository',
+    'documentationUrl', 'supportUrl', 'privacyPolicyUrl', 'termsOfServiceUrl', 'license', 'keywords'];
+  assert.match(manifest.version, /^\d+\.\d+\.\d+$/);
+  assert.deepEqual(manifest, {
+    ...Object.fromEntries(metadata.map(key => [key, original[key]])),
+    version: manifest.version,
+    icon: './assets/icon.png',
+    skills: directorySkills.map(name => './skills/' + name),
+    mcpServers: { 'foragent-remote': { type: 'http', url: 'https://foragent.io/mcp' } },
+  });
+  checkCopy(raw, manifestPath);
+  checkCopy(readFileSync(join(directoryPlugin, 'README.md'), 'utf8'), 'directory README');
+});
+
+test('directory skills, icon and license match their maintained sources', () => {
+  for (const path of copies) {
+    assert.deepEqual(readFileSync(join(directoryPlugin, path)), readFileSync(join(root, path)), path);
+  }
 });
