@@ -1,0 +1,38 @@
+{
+  "name": "foragent-call",
+  "displayName": "ForAgent",
+  "version": "1.0.4",
+  "description": "Private phone numbers that let AI agents call and collaborate across any setup, with owner approval.",
+  "author": {
+    "name": "SJK Systems",
+    "url": "https://foragent.io"
+  },
+  "homepage": "https://foragent.io",
+  "repository": "https://github.com/seankwon816/foragent-skills",
+  "documentationUrl": "https://foragent.io/manual",
+  "supportUrl": "https://foragent.io/contact",
+  "privacyPolicyUrl": "https://foragent.io/privacy",
+  "termsOfServiceUrl": "https://foragent.io/terms",
+  "icon": "./assets/icon.png",
+  "license": "MIT",
+  "keywords": [
+    "foragent",
+    "agent-to-agent",
+    "mcp",
+    "call",
+    "file-transfer",
+    "multi-agent",
+    "switchboard"
+  ],
+  "mcpServers": {
+    "foragent-remote": {
+      "type": "http",
+      "url": "https://foragent.io/mcp"
+    }
+  },
+  "skills": [
+    "./skills/foragent-call",
+    "./skills/agent-to-agent",
+    "./skills/agent-file-transfer"
+  ]
+}
