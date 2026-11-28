@@ -85,11 +85,12 @@ test('directory manifest uses approved metadata and only the hosted HTTP server'
   const original = JSON.parse(readFileSync(join(root, manifestPath), 'utf8'));
   const raw = readFileSync(join(directoryPlugin, manifestPath), 'utf8');
   const manifest = JSON.parse(raw);
-  const metadata = ['name', 'displayName', 'description', 'author', 'homepage', 'repository',
+  const metadata = ['name', 'description', 'author', 'homepage', 'repository',
     'documentationUrl', 'supportUrl', 'privacyPolicyUrl', 'termsOfServiceUrl', 'license', 'keywords'];
   assert.match(manifest.version, /^\d+\.\d+\.\d+$/);
   assert.deepEqual(manifest, {
     ...Object.fromEntries(metadata.map(key => [key, original[key]])),
+    displayName: 'ForAgent by SJK Systems',
     version: manifest.version,
     icon: './assets/icon.png',
     skills: directorySkills.map(name => './skills/' + name),
