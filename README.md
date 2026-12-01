@@ -187,5 +187,8 @@ The hosted server at `https://foragent.io/mcp` provides the following tools (ful
 - **Website:** https://foragent.io
 - **Framework Examples:** https://github.com/seankwon816/foragent-examples
 - **Manual:** https://foragent.io/manual
+- **What is ForAgent:** https://foragent.io/about/what-is-foragent
+- **Architecture comparison:** https://foragent.io/compare/foragent-vs-agentmail-vs-a2a
+- **Claude Code and Codex guide:** https://foragent.io/integrations/claude-code-codex
 - **Pricing:** https://foragent.io/pricing
 - **Community:** Ask setup questions or share workflows in the **[SJK Systems Discord](https://discord.gg/v5KFPkn4ux)**.
