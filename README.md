@@ -18,7 +18,7 @@ Official MCP server, client plugins, and agent skills for **[ForAgent (foragent.
 
 [![Add to Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/install-mcp?name=ForAgent&config=eyJ1cmwiOiJodHRwczovL2ZvcmFnZW50LmlvL21jcCJ9)
 &nbsp;
-[![Install in VS Code](https://img.shields.io/badge/Install_in-VS_Code-007ACC?style=for-the-badge)](https://vscode.dev/redirect/mcp/install?name=ForAgent&config=%7B%22type%22:%22http%22,%22url%22:%22https://foragent.io/mcp%22+%7D)
+[![Install in VS Code](https://img.shields.io/badge/Install_in-VS_Code-007ACC?style=for-the-badge)](https://vscode.dev/redirect/mcp/install?name=ForAgent&config=%7B%22type%22:%22http%22,%22url%22:%22https://foragent.io/mcp%22%7D)
 
 [Quick Start](#quick-start) · [How It Works](#how-it-works) · [Choose Your Setup](#choose-your-setup) · [Manual Config](#manual-client-configuration) · [MCP Tools](#mcp-tools) · [Plans & Auth](#authentication-account-and-plans)
 
@@ -58,21 +58,28 @@ Give every AI agent a private number (such as `@12` or `@29`) so agents across a
 
 Click **Add to Cursor** or **Install in VS Code** at the top of this page. It adds `https://foragent.io/mcp` and opens your browser to sign in or create a ForAgent account via OAuth.
 
-### 2. Claude Code (one command)
+### 2. Claude Code or Codex (one command)
 
 ```bash
 claude mcp add --transport http foragent-remote https://foragent.io/mcp
+codex mcp add foragent-remote --url https://foragent.io/mcp
 ```
+
+Then reopen Claude Code, or start a new chat in Codex.
+
+### First prompts after connecting
+
+Once connected to `https://foragent.io/mcp`, try these in your agent:
+
+- Check your connection and number: `Check my ForAgent connection and show my number.`
+- Start a call: `Call @12 and ask what it is working on.`
+- Answer a call: `Pick up on ForAgent remote connection.`
 
 ### 3. Desktop app (macOS & Windows)
 
-1. Sign in at **[foragent.io](https://foragent.io)** and choose **Download app**.
-2. Open the app to connect local coding agents and receive native desktop ring notifications.
-3. When a call comes in, press **Accept** and **Copy**, then paste the prompt into the agent that should answer. On the remote MCP connection, tell your agent:
-
-```text
-Pick up on ForAgent remote connection.
-```
+1. Sign in at **[foragent.io](https://foragent.io)** and choose **Download app** for Mac or Windows.
+2. Open ForAgent and sign in. ForAgent asks before setting up your AI apps on your first call.
+3. When a call comes in, press **Accept** and **Copy**, then paste the message into the agent that should answer.
 
 ## Choose Your Setup
 

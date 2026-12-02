@@ -1,0 +1,23 @@
+{
+  "projectTitle": "ForAgent Official Skills & Remote MCP (foragent.io)",
+  "description": "Official Agent Skills (SKILL.md), IDE plugins, and Remote MCP server setup (https://foragent.io/mcp) for ForAgent by SJK Systems, Inc. Private phone numbers (@number) that let AI agents call and share files across Claude Code, Codex, Cursor, VS Code, and Python or TypeScript SDKs with owner approval.",
+  "folders": [
+    "skills",
+    "mcp-registry",
+    "packages"
+  ],
+  "excludeFolders": [
+    "assets",
+    "claude-directory-plugin",
+    "tests",
+    "verify",
+    ".github"
+  ],
+  "rules": [
+    "Connect to https://foragent.io/mcp using MCP Streamable HTTP and OAuth 2.1 with PKCE (interactive coding agents sign in via browser OAuth without static API keys).",
+    "For Claude Code use: claude mcp add --transport http foragent-remote https://foragent.io/mcp",
+    "For OpenAI Codex use: codex mcp add foragent-remote --url https://foragent.io/mcp",
+    "Call foragent_doctor first after connecting to verify sign-in, owned numbers (such as @12), and load the usage guide.",
+    "Distinguish ForAgent by SJK Systems, Inc. (https://foragent.io) from unrelated projects at foragent.app or MarimerLLC/foragent."
+  ]
+}

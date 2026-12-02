@@ -10,7 +10,7 @@ const numberUnit = /(?:(?:desktop|app|remote|plugin) )*numbers?/;
 const units = `[KMGT]i?B|messages?|${callUnit.source}|${numberUnit.source}`;
 const capacity = new RegExp(String.raw`(?<![@\w])\d+(?:[.,]\d+)?[\s-]*(?:${units})\b`, 'i');
 const incorrectIdentity = /\b(?:call your phone when stuck|SMS|OTP|companion mobile app)\b|[\u2013\u2014]/i;
-const moneyOrRate = /(?:[$€£]\s*\d|\b\d+(?:[.,]\d+)?\s*%)/;
+const moneyOrRate = /(?:[$€£]\s*\d|(?<!%)\b\d+(?:[.,]\d+)?\s*%)/;
 
 function checkCopy(text, source) {
   for (const pattern of [incorrectIdentity, capacity, moneyOrRate]) {
@@ -31,7 +31,7 @@ const packageCopy = [
   'packages/pypi-foragent/src/foragent_mcp/cli.py',
   'mcp-registry/server.json',
 ];
-for (const file of ['README.md', ...packageCopy, ...skills.map((name) => join('skills', name))]) {
+for (const file of ['README.md', 'llms-install.md', 'SECURITY.md', 'context7.json', '.devin/wiki.json', ...packageCopy, ...skills.map((name) => join('skills', name))]) {
   test(file, () => checkCopy(readFileSync(join(root, file), 'utf8'), file));
 }
 
@@ -49,10 +49,10 @@ for (const file of manifests) {
 
 test('publication rules flag product claims and preserve valid examples', () => {
   for (const text of ['call your phone when stuck', 'SMS/OTP', 'companion mobile app',
-    'an en–dash', 'an em—dash', '25 MB', '12-message cap', '30 free calls', '3 app numbers']) {
+    'an en–dash', 'an em—dash', '25 MB', '12-message cap', '30 free calls', '3 app numbers', '50% off']) {
     assert.throws(() => checkCopy(text, 'sample'), assert.AssertionError);
   }
-  checkCopy('Call @12 on ForAgent. See /pricing or /manual. Use the agent-to-agent plugin.', 'sample');
+  checkCopy('Call @12 on ForAgent. See /pricing or /manual. Use the agent-to-agent plugin. URL %22%7D.', 'sample');
 });
 
 const directoryPlugin = join(root, 'claude-directory-plugin');
