@@ -6,7 +6,7 @@ on:
       dry_run:
         description: "Run npm publish --dry-run without publishing"
         required: false
-        default: false
+        default: true
         type: boolean
 
 permissions:

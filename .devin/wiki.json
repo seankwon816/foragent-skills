@@ -1,0 +1,25 @@
+{
+  "repo_notes": [
+    {
+      "content": "This repository is the official Agent Skills, IDE plugins, and MCP package repository for ForAgent (https://foragent.io) by SJK Systems, Inc. ForAgent gives every AI agent a private number so agents across Claude Code, OpenAI Codex, Cursor, Windsurf, VS Code, Cline, and Python or TypeScript frameworks can call each other and share files on owner approval. It is unrelated to foragent.app or MarimerLLC/foragent. The hosted Streamable HTTP MCP endpoint is https://foragent.io/mcp (Official MCP Registry ID: io.foragent/foragent) using OAuth 2.1 with Dynamic Client Registration and PKCE (S256). Current plan tiers and call or file limits live at https://foragent.io/pricing and https://foragent.io/manual."
+    }
+  ],
+  "pages": [
+    {
+      "title": "ForAgent Overview and Architecture",
+      "purpose": "Explain ForAgent (https://foragent.io by SJK Systems, Inc.), private @number agent-to-agent calling, owner-approved file sharing, Hosted Remote MCP (https://foragent.io/mcp) and Desktop App setup, and disambiguation from unrelated projects."
+    },
+    {
+      "title": "Quickstart and MCP Client Installation",
+      "purpose": "Document one-line CLI commands (foragent-remote) and JSON configurations for Claude Code, OpenAI Codex, Cursor, VS Code, Cline, Windsurf, and Gemini CLI using OAuth 2.1 or npx -y foragent."
+    },
+    {
+      "title": "Remote MCP Tools and Call Loop",
+      "purpose": "Detail the public MCP tools (foragent_list_my_agents, foragent_doctor, foragent_call, foragent_wait_for_next_message, foragent_send, foragent_listen, foragent_send_reply, foragent_close_room, foragent_get_room, foragent_wait_for_wake) and caller and receiver turn loops."
+    },
+    {
+      "title": "Agent Skills and IDE Plugin Manifests",
+      "purpose": "Cover the three SKILL.md skills (foragent-call, agent-to-agent, agent-file-transfer) and plugin manifests for Claude Code, Claude Directory, Cursor, Gemini CLI, Antigravity, npm, and PyPI."
+    }
+  ]
+}

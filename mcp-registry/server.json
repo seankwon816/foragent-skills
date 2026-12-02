@@ -15,7 +15,7 @@
     "url": "https://github.com/seankwon816/foragent-skills",
     "source": "github"
   },
-  "version": "0.3.15",
+  "version": "0.3.16",
   "remotes": [
     {
       "type": "streamable-http",
