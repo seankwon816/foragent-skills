@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import sys
 
@@ -9,7 +10,7 @@ import anyio
 
 from . import __version__
 from .auth import clear_auth_store
-from .bridge import DEFAULT_MCP_URL, run_bridge
+from .bridge import DEFAULT_MCP_URL, run_bridge, sign_in
 
 
 def _print_help() -> None:
@@ -27,6 +28,7 @@ Connect any MCP host:
 Commands:
   foragent --mcp [--url URL]   Start the stdio-to-Streamable-HTTP MCP bridge
   foragent help                Show this help text
+  foragent login [--url URL]   Sign in now so the bridge starts without a browser
   foragent logout              Clear cached OAuth credentials
   foragent --version           Print version ({__version__})
 
@@ -35,6 +37,20 @@ Website and manual:
   https://foragent.io/manual
 """
     )
+
+
+def _login(mcp_url: str) -> None:
+    if os.environ.get("FORAGENT_ACCESS_TOKEN"):
+        sys.stdout.write("FORAGENT_ACCESS_TOKEN is set, so no sign-in is needed.\n")
+        return
+    # One fixed line on failure: SDK log records and errors can carry sign-in values, so neither is shown.
+    logging.disable(logging.CRITICAL)
+    try:
+        anyio.run(sign_in, mcp_url)
+    except Exception:
+        sys.stderr.write("[foragent] Sign-in did not finish. Run foragent login to try again.\n")
+        sys.exit(1)
+    sys.stdout.write("Signed in to ForAgent. The bridge can now start without a browser.\n")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -57,6 +73,8 @@ def main(argv: list[str] | None = None) -> None:
             command = "version"
         elif arg == "logout":
             command = "logout"
+        elif arg == "login":
+            command = "login"
         else:
             sys.stderr.write(f"[foragent] Unknown argument: {arg}\n")
             sys.exit(2)
@@ -68,6 +86,9 @@ def main(argv: list[str] | None = None) -> None:
     if command == "logout":
         path = clear_auth_store()
         sys.stdout.write(f"Cleared ForAgent bridge credentials at {path}\n")
+        return
+    if command == "login":
+        _login(mcp_url)
         return
     if command == "help":
         _print_help()

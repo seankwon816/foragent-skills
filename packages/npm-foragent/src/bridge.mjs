@@ -1,6 +1,20 @@
 import { createInterface } from 'node:readline';
 import { ForAgentOAuthClient } from './oauth.mjs';
 
+const log = (msg) => process.stderr.write(`[foragent] ${msg}\n`);
+
+// The bridge and `foragent login` share this, so both use the same saved sign-in.
+function createBridgeOAuthClient({ mcpUrl, storePath } = {}) {
+  const targetUrl = mcpUrl || process.env.FORAGENT_MCP_URL || 'https://foragent.io/mcp';
+  return { targetUrl, oauth: new ForAgentOAuthClient(targetUrl, { storePath, log }) };
+}
+
+// Runs the bridge's start-up sign-in once, so a bridge started later finds it saved.
+export async function signIn({ mcpUrl, storePath } = {}) {
+  const { oauth } = createBridgeOAuthClient({ mcpUrl, storePath });
+  await oauth.ensureAccessToken();
+}
+
 function writeStdoutMessage(msg) {
   const line = typeof msg === 'string' ? msg : JSON.stringify(msg);
   process.stdout.write(`${line}\n`);
@@ -57,9 +71,7 @@ async function forwardSseBody(response, onMessage) {
 }
 
 export async function runStdioBridge({ mcpUrl, storePath } = {}) {
-  const targetUrl = mcpUrl || process.env.FORAGENT_MCP_URL || 'https://foragent.io/mcp';
-  const log = (msg) => process.stderr.write(`[foragent] ${msg}\n`);
-  const oauth = new ForAgentOAuthClient(targetUrl, { storePath, log });
+  const { targetUrl, oauth } = createBridgeOAuthClient({ mcpUrl, storePath });
 
   let sessionId = null;
   let protocolVersion = null;

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { readFileSync } from 'node:fs';
-import { runStdioBridge } from '../src/bridge.mjs';
+import { runStdioBridge, signIn } from '../src/bridge.mjs';
 import { clearAuthStore, getAuthStorePath } from '../src/oauth.mjs';
 
 const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
@@ -22,6 +22,7 @@ Install the official Agent Skill:
 Commands:
   foragent --mcp [--url URL]   Start the stdio-to-Streamable-HTTP MCP bridge
   foragent help                Show this help text
+  foragent login [--url URL]   Sign in now so the bridge starts without a browser
   foragent logout              Clear cached OAuth credentials
   foragent --version           Print version (${pkg.version})
 
@@ -50,11 +51,29 @@ function parseArgs(argv) {
       command = 'version';
     } else if (arg === 'logout') {
       command = 'logout';
+    } else if (arg === 'login') {
+      command = 'login';
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
   }
   return { forceMcp, command, mcpUrl };
+}
+
+async function login(mcpUrl) {
+  if (process.env.FORAGENT_ACCESS_TOKEN) {
+    process.stdout.write('FORAGENT_ACCESS_TOKEN is set, so no sign-in is needed.\n');
+    return;
+  }
+  try {
+    await signIn({ mcpUrl });
+  } catch {
+    // One fixed line: the error itself is not shown, so no sign-in detail can reach the terminal.
+    process.stderr.write('[foragent] Sign-in did not finish. Run foragent login to try again.\n');
+    process.exitCode = 1;
+    return;
+  }
+  process.stdout.write('Signed in to ForAgent. The bridge can now start without a browser.\n');
 }
 
 async function main() {
@@ -68,6 +87,10 @@ async function main() {
     const storePath = getAuthStorePath();
     clearAuthStore(storePath);
     process.stdout.write(`Cleared ForAgent bridge credentials at ${storePath}\n`);
+    return;
+  }
+  if (command === 'login') {
+    await login(mcpUrl);
     return;
   }
   if (command === 'help') {

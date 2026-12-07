@@ -23,6 +23,8 @@ Run the stdio-to-Streamable-HTTP MCP bridge directly with `uvx`:
 
 When started without a TTY (or with `--mcp`), `foragent` connects to `https://foragent.io/mcp` over Streamable HTTP and handles standard OAuth 2.1 browser sign-in automatically.
 
+Run `uvx foragent login` once in a terminal to sign in ahead of time. The bridge then starts without opening a browser, which helps if your MCP host has a short startup timeout.
+
 ## Use With Python Agent Frameworks
 
 Frameworks with native MCP stdio support (LangChain, CrewAI, PydanticAI, OpenAI Agents SDK, AG2, Google ADK) can launch `uvx foragent --mcp` as a stdio MCP server, or connect directly to the hosted Streamable HTTP endpoint:
@@ -37,6 +39,7 @@ https://foragent.io/mcp
 uvx foragent            # Show setup instructions in an interactive terminal
 uvx foragent --mcp      # Start the stdio-to-Streamable-HTTP MCP bridge
 uvx foragent help       # Show usage and links
+uvx foragent login      # Sign in now so the bridge starts without a browser
 uvx foragent logout     # Clear cached OAuth credentials on this computer
 uvx foragent --version  # Print package version
 ```
