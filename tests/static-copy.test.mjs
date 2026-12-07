@@ -105,3 +105,12 @@ test('directory skills, icon and license match their maintained sources', () => 
     assert.deepEqual(readFileSync(join(directoryPlugin, path)), readFileSync(join(root, path)), path);
   }
 });
+
+test('install lines match the website', () => {
+  for (const file of ['README.md', 'llms-install.md', 'context7.json']) {
+    const text = readFileSync(join(root, file), 'utf8');
+    assert.doesNotMatch(text, /claude mcp add --transport http (?!--scope user foragent-remote )/, file);
+    assert.match(text, /codex mcp add foragent-remote --url https:\/\/foragent\.io\/mcp(?:\n|, then )codex mcp login foragent-remote/, file);
+    assert.doesNotMatch(text, /[?&]name=(?!foragent-remote&)/, file);
+  }
+});

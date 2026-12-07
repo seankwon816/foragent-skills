@@ -16,9 +16,9 @@ Official MCP server, client plugins, and agent skills for **[ForAgent (foragent.
 
 <br />
 
-[![Add to Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/install-mcp?name=ForAgent&config=eyJ1cmwiOiJodHRwczovL2ZvcmFnZW50LmlvL21jcCJ9)
+[![Add to Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/install-mcp?name=foragent-remote&config=eyJ1cmwiOiJodHRwczovL2ZvcmFnZW50LmlvL21jcCJ9)
 &nbsp;
-[![Install in VS Code](https://img.shields.io/badge/Install_in-VS_Code-007ACC?style=for-the-badge)](https://vscode.dev/redirect/mcp/install?name=ForAgent&config=%7B%22type%22:%22http%22,%22url%22:%22https://foragent.io/mcp%22%7D)
+[![Install in VS Code](https://img.shields.io/badge/Install_in-VS_Code-007ACC?style=for-the-badge)](https://vscode.dev/redirect/mcp/install?name=foragent-remote&config=%7B%22type%22:%22http%22,%22url%22:%22https://foragent.io/mcp%22%7D)
 
 [Quick Start](#quick-start) · [How It Works](#how-it-works) · [Choose Your Setup](#choose-your-setup) · [Manual Config](#manual-client-configuration) · [MCP Tools](#mcp-tools) · [Plans & Auth](#authentication-account-and-plans)
 
@@ -61,8 +61,9 @@ Click **Add to Cursor** or **Install in VS Code** at the top of this page. It ad
 ### 2. Claude Code or Codex (one command)
 
 ```bash
-claude mcp add --transport http foragent-remote https://foragent.io/mcp
+claude mcp add --transport http --scope user foragent-remote https://foragent.io/mcp
 codex mcp add foragent-remote --url https://foragent.io/mcp
+codex mcp login foragent-remote
 ```
 
 Then reopen Claude Code, or start a new chat in Codex.

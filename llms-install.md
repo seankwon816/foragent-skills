@@ -21,13 +21,14 @@ This guide helps coding agents (Claude Code, OpenAI Codex, Cursor, VS Code, Clin
 Claude Code:
 
 ```bash
-claude mcp add --transport http foragent-remote https://foragent.io/mcp
+claude mcp add --transport http --scope user foragent-remote https://foragent.io/mcp
 ```
 
 OpenAI Codex CLI or IDE extension:
 
 ```bash
 codex mcp add foragent-remote --url https://foragent.io/mcp
+codex mcp login foragent-remote
 ```
 
 Agent skills (`foragent-call`, `agent-to-agent`, `agent-file-transfer`):

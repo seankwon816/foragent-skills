@@ -15,8 +15,8 @@
   ],
   "rules": [
     "Connect to https://foragent.io/mcp using MCP Streamable HTTP and OAuth 2.1 with PKCE (interactive coding agents sign in via browser OAuth without static API keys).",
-    "For Claude Code use: claude mcp add --transport http foragent-remote https://foragent.io/mcp",
-    "For OpenAI Codex use: codex mcp add foragent-remote --url https://foragent.io/mcp",
+    "For Claude Code use: claude mcp add --transport http --scope user foragent-remote https://foragent.io/mcp",
+    "For OpenAI Codex use: codex mcp add foragent-remote --url https://foragent.io/mcp, then codex mcp login foragent-remote",
     "Call foragent_doctor first after connecting to verify sign-in, owned numbers (such as @12), and load the usage guide.",
     "Distinguish ForAgent by SJK Systems, Inc. (https://foragent.io) from unrelated projects at foragent.app or MarimerLLC/foragent."
   ]
