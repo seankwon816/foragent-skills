@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -224,6 +225,40 @@ class LoginTests(unittest.TestCase):
         result = self.cli("--help")
         self.assertEqual(result.returncode, 0)
         self.assertIn(HELP_LINE, result.stdout.splitlines())
+
+    @unittest.skipIf(
+        os.name != "posix" or signal.getsignal(signal.SIGINT) == signal.SIG_IGN,
+        "sends SIGINT the way a terminal does on Ctrl+C",
+    )
+    def test_ctrl_c_while_waiting_for_the_browser_stops_login_at_once(self) -> None:
+        # The real CLI with no browser: nobody follows the sign-in link, so login waits until Ctrl+C.
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "foragent_mcp.cli", "login", "--url", self.fake.mcp_url],
+            env=self.env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        watchdog = threading.Timer(60, proc.kill)
+        watchdog.start()
+        try:
+            assert proc.stderr is not None
+            prompt = proc.stderr.readline()
+            proc.send_signal(signal.SIGINT)
+            try:
+                stdout, stderr = proc.communicate(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                self.fail("Ctrl+C must stop login without waiting for the sign-in timeout")
+        finally:
+            watchdog.cancel()
+        self.assertRegex(prompt.rstrip("\n"), PROMPT)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(stdout, "")
+        self.assertEqual(stderr, "", "Ctrl+C prints no traceback")
+        self.assertFalse(self.store.exists() and "tokens" in self.saved_entry(), "no token is saved")
 
 
 if __name__ == "__main__":

@@ -189,8 +189,13 @@ class LoopbackCallbackServer:
                 raise item
             return item
 
-        return await anyio.to_thread.run_sync(_wait)
+        # A cancel (such as Ctrl+C) stops waiting at once; close() then ends the waiting thread.
+        return await anyio.to_thread.run_sync(_wait, abandon_on_cancel=True)
 
     def close(self) -> None:
         self._server.shutdown()
         self._server.server_close()
+        try:
+            self._result_queue.put_nowait(RuntimeError("Sign-in was closed."))
+        except queue.Full:
+            pass

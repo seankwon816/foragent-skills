@@ -47,6 +47,8 @@ def _login(mcp_url: str) -> None:
     logging.disable(logging.CRITICAL)
     try:
         anyio.run(sign_in, mcp_url)
+    except KeyboardInterrupt:
+        sys.exit(130)
     except Exception:
         sys.stderr.write("[foragent] Sign-in did not finish. Run foragent login to try again.\n")
         sys.exit(1)
