@@ -13,6 +13,7 @@ const TRANSIENT_JITTER_MS = 250;
 
 const SAFE_TIMEOUT_MESSAGE = 'Request timed out.';
 const UNSAFE_TIMEOUT_MESSAGE = 'Request timed out. It may have gone through, so check before you retry.';
+const NO_ANSWER_MESSAGE = 'No answer came back. It may have gone through, so check before you retry.';
 
 const SAFE_METHODS = new Set(['initialize', 'tools/list']);
 const SAFE_TOOLS = new Set([
@@ -184,6 +185,7 @@ function containsSessionNotSupported(msg) {
 }
 
 function createOperation(requestIds) {
+  const requestIdSet = new Set(requestIds);
   const cancelledIds = new Set();
   const answeredIds = new Set();
   const abortListeners = new Set();
@@ -192,6 +194,7 @@ function createOperation(requestIds) {
 
   return {
     requestIds,
+    hasRequestId: (id) => requestIdSet.has(id),
     isShutdown: () => shutdown,
     isRequestCancelled: (id) => shutdown || cancelledIds.has(id),
     isRequestAnswered: (id) => answeredIds.has(id),
@@ -407,9 +410,11 @@ export async function runStdioBridge({
             if (
               item
               && item.jsonrpc === '2.0'
+              && item.method === undefined
+              && ('result' in item || 'error' in item)
               && item.id !== null
               && item.id !== undefined
-              && op.requestIds.includes(item.id)
+              && op.hasRequestId(item.id)
             ) {
               if (!op.isRequestCancelled(item.id) && !op.isRequestAnswered(item.id)) {
                 op.markAnswered(item.id);
@@ -560,7 +565,14 @@ export async function runStdioBridge({
           emitErrorForRequests(op, code, message, msg.error.data);
           return;
         }
-        if (msg.id !== undefined && msg.id !== null) {
+        const isResponseForOp = (
+          msg.method === undefined
+          && ('result' in msg || 'error' in msg)
+          && msg.id !== undefined
+          && msg.id !== null
+          && op.hasRequestId(msg.id)
+        );
+        if (isResponseForOp) {
           if (op.isRequestCancelled(msg.id) || op.isRequestAnswered(msg.id)) return;
           op.markAnswered(msg.id);
         } else if (op.isAllCancelled()) {
@@ -730,6 +742,9 @@ export async function runStdioBridge({
 
     try {
       await sendHttp(payload, op);
+      if (!op.isAllCancelled()) {
+        emitErrorForRequests(op, -32000, NO_ANSWER_MESSAGE);
+      }
     } catch (err) {
       if (op.isAllCancelled() || err?.bridgeAbort) return;
       const message = err instanceof Error ? err.message : 'ForAgent bridge request failed';

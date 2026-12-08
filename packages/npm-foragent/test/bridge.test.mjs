@@ -931,3 +931,158 @@ test('(h) SSE result then stream break, SSE result then timeout, and partial SSE
   assert.equal(res106.length, 1);
   assert.equal(res106[0].error?.message, 'Request timed out.');
 });
+
+test('(i) SSE server request reusing host id passes through before host response; cancelled op drops method messages', async (t) => {
+  const { fake, bridge } = await setup(t, {
+    bridgeOptions: { transientBackoffMs: [10, 20], retryJitterMs: 0, transientJitterMs: 0 },
+  });
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  let postsFor7 = 0;
+  let cancelArrivedResolve;
+  const cancelArrived = new Promise((resolve) => { cancelArrivedResolve = resolve; });
+
+  fake.setMcpHandler(async ({ req, res, message, sendJson }) => {
+    if (req.method !== 'POST') return false;
+    if (message?.method === 'notifications/cancelled') {
+      cancelArrivedResolve();
+      res.writeHead(202);
+      res.end();
+      return;
+    }
+    if (message?.id === 7) {
+      postsFor7 += 1;
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'elicitation/create', params: { message: 'confirm?' } })}\n\n`);
+      await sleep(40);
+      res.write(`event: message\ndata: ${JSON.stringify(okToolResult(7, { ok: true, answer: 'real' }))}\n\n`);
+      res.end();
+      return;
+    }
+    if (message?.id === 8) {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      await sleep(200);
+      if (!res.writableEnded && !res.destroyed) {
+        res.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', id: 8, method: 'elicitation/create', params: { message: 'late' } })}\n\n`);
+        res.write(`event: message\ndata: ${JSON.stringify(okToolResult(8, { ok: true }))}\n\n`);
+        res.end();
+      }
+      return true;
+    }
+    sendJson(200, okToolResult(message.id, { ok: true }));
+  });
+
+  // 1) Server request {id: 7, method: "elicitation/create"} followed by result for host request 7
+  bridge.send(toolCall(7, 'foragent_send', { message: 'hello' }));
+  await bridge.waitFor(
+    (msgs) => msgs.some((m) => m.id === 7 && m.method === 'elicitation/create')
+      && msgs.some((m) => m.id === 7 && 'result' in m),
+    1_500,
+    'server request and real response for id=7',
+  );
+  await sleep(100);
+  const for7 = bridge.messages.filter((m) => m.id === 7);
+  assert.equal(postsFor7, 1, 'unsafe request must be sent once');
+  assert.equal(for7.length, 2);
+  assert.equal(for7[0].method, 'elicitation/create');
+  assert.equal('result' in for7[0], false);
+  assert.equal('error' in for7[0], false);
+  assert.equal(for7[1].method, undefined);
+  assert.equal(for7[1].error, undefined);
+  assert.match(for7[1].result.content[0].text, /"answer":"real"/);
+  assert.equal(for7.filter((m) => m.method === undefined && ('result' in m || 'error' in m)).length, 1);
+
+  // 2) All requests of the op cancelled -> server request with method is dropped
+  bridge.send(toolCall(8, 'foragent_get_room', { roomId: 'r1' }));
+  await sleep(30);
+  bridge.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 8 } });
+  await cancelArrived;
+  await sleep(250);
+  bridge.send(toolCall(9, 'foragent_doctor'));
+  await bridge.waitForId(9, 1_500);
+  assert.equal(bridge.messages.filter((m) => m.id === 8).length, 0);
+});
+
+test('(j) SSE stream ending normally without answering all ids returns one error per unanswered id', async (t) => {
+  const NO_ANSWER_TEXT = 'No answer came back. It may have gone through, so check before you retry.';
+  const { fake, bridge } = await setup(t, {
+    bridgeOptions: { transientBackoffMs: [10, 20], retryJitterMs: 0, transientJitterMs: 0 },
+  });
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  let batchPosts = 0;
+  let singlePosts = 0;
+
+  fake.setMcpHandler(async ({ req, res, message, sendJson }) => {
+    if (req.method !== 'POST') return false;
+    if (message?.method === 'notifications/cancelled') {
+      res.writeHead(202);
+      res.end();
+      return;
+    }
+    if (Array.isArray(message)) {
+      batchPosts += 1;
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(`event: message\ndata: ${JSON.stringify(okToolResult(11, { ok: true, id: 11 }))}\n\n`);
+      res.end();
+      return;
+    }
+    if (message?.id === 13) {
+      singlePosts += 1;
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken: 1, progress: 1 } })}\n\n`);
+      res.end();
+      return;
+    }
+    if (message?.id === 14) {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      await sleep(150);
+      if (!res.writableEnded && !res.destroyed) res.end();
+      return true;
+    }
+    sendJson(200, okToolResult(message.id, { ok: true }));
+  });
+
+  // 1) SSE batch [11, 12] sending only 11's result and ending cleanly -> 11 gets result, 12 gets 1 error
+  bridge.send([
+    toolCall(11, 'foragent_get_room', { roomId: 'r1' }),
+    toolCall(12, 'foragent_doctor'),
+  ]);
+  await bridge.waitFor(
+    (msgs) => msgs.some((m) => m.id === 11) && msgs.some((m) => m.id === 12),
+    1_500,
+    'responses for batch [11, 12]',
+  );
+  await sleep(100);
+  assert.equal(batchPosts, 1, 'batch must not be sent twice');
+  const res11 = bridge.messages.filter((m) => m.id === 11);
+  const res12 = bridge.messages.filter((m) => m.id === 12);
+  assert.equal(res11.length, 1);
+  assert.equal(res11[0].error, undefined);
+  assert.equal(res12.length, 1);
+  assert.equal(res12[0].error?.code, -32000);
+  assert.equal(res12[0].error?.message, NO_ANSWER_TEXT);
+
+  // 2) Single request whose SSE stream ends normally with no answer -> 1 error with its id
+  bridge.send(toolCall(13, 'foragent_send', { message: 'hi' }));
+  await bridge.waitFor(
+    (msgs) => msgs.some((m) => m.id === 13),
+    1_500,
+    'error response for id=13',
+  );
+  await sleep(100);
+  assert.equal(singlePosts, 1, 'single request must not be sent twice');
+  const res13 = bridge.messages.filter((m) => m.id === 13);
+  assert.equal(res13.length, 1);
+  assert.equal(res13[0].error?.code, -32000);
+  assert.equal(res13[0].error?.message, NO_ANSWER_TEXT);
+
+  // 3) Cancelled single request whose SSE stream ends normally -> no error written
+  bridge.send(toolCall(14, 'foragent_get_room', { roomId: 'r1' }));
+  await sleep(30);
+  bridge.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 14 } });
+  await sleep(200);
+  bridge.send(toolCall(15, 'foragent_doctor'));
+  await bridge.waitForId(15, 1_500);
+  assert.equal(bridge.messages.filter((m) => m.id === 14).length, 0);
+});
