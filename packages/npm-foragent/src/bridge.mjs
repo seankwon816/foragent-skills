@@ -710,7 +710,13 @@ export async function runStdioBridge({
           const wwwAuth = response.headers.get('www-authenticate');
           await response.text().catch(() => '');
           attempt.cleanup();
-          await oauth.ensureAccessToken({ forceRefresh: true, wwwAuthenticate: wwwAuth });
+          try {
+            await oauth.ensureAccessToken({ forceRefresh: true, wwwAuthenticate: wwwAuth });
+          } catch (authErr) {
+            // A declined or failed sign-in is the answer, not a network blip: never retry it (a retry would open a second browser).
+            if (authErr && typeof authErr === 'object') authErr.bridgeNoRetry = true;
+            throw authErr;
+          }
           continue;
         }
 
@@ -811,7 +817,7 @@ export async function runStdioBridge({
           timeoutErr.bridgeTimeout = true;
           throw timeoutErr;
         }
-        if (!emittedAny && safeToRetry && transientRetries < MAX_RETRIES && !(err instanceof SyntaxError)) {
+        if (!emittedAny && safeToRetry && transientRetries < MAX_RETRIES && !(err instanceof SyntaxError) && !err?.bridgeNoRetry) {
           transientRetries += 1;
           attempt.cleanup();
           const ok = await waitWithCancel(transientDelayMs(transientRetries - 1), op);

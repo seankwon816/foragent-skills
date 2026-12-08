@@ -85,7 +85,7 @@ async function closedPort() {
   return port;
 }
 
-async function setup(t) {
+async function setup(t, { browserDelayS = 0 } = {}) {
   const fake = await startFakeForAgent();
   const dir = mkdtempSync(join(tmpdir(), 'foragent-login-test-'));
   t.after(async () => {
@@ -96,7 +96,8 @@ async function setup(t) {
   mkdirSync(spyDir);
   for (const name of ['open', 'xdg-open']) {
     const spy = join(spyDir, name);
-    writeFileSync(spy, `#!/bin/sh\nexec "${process.execPath}" "${fakeBrowserPath}" "$@"\n`);
+    const pause = browserDelayS ? `sleep ${browserDelayS}\n` : '';
+    writeFileSync(spy, `#!/bin/sh\n${pause}exec "${process.execPath}" "${fakeBrowserPath}" "$@"\n`);
     chmodSync(spy, 0o755);
   }
   const storePath = join(dir, 'config', 'bridge-auth.json');
@@ -195,6 +196,24 @@ test('after login, the bridge answers initialize and opens the browser 0 times',
   assert.equal(ctx.fake.counts.authorize, 1);
   assert.equal(ctx.fake.counts.register, 1);
   assert.equal(ctx.fake.counts.initialize, initBeforeBridge + 1);
+});
+
+test('a declined re-sign-in fails initialize with one browser open, even if the saved sign-in expires meanwhile', { skip: spyNeedsPosix }, async (t) => {
+  // The browser spy takes 4 s, so the saved token passes the 60 s refresh margin while the declined sign-in runs.
+  const ctx = await setup(t, { browserDelayS: 4 });
+  assert.equal((await ctx.login()).code, 0);
+  const opensAfterLogin = ctx.browserOpens();
+  const store = JSON.parse(readFileSync(ctx.storePath, 'utf8'));
+  store[storeKey(ctx.fake.mcpUrl)].expiresAt = Date.now() + 63_000;
+  writeFileSync(ctx.storePath, JSON.stringify(store));
+  ctx.fake.revokeAllTokens();
+  ctx.fake.declineSignIn();
+
+  const bridge = await bridgeInitialize(ctx.env, ctx.fake.mcpUrl);
+  assertNoSecrets(ctx.fake, bridge.stderr);
+  assert.equal(bridge.response?.id, 1);
+  assert.ok(bridge.response?.error, 'initialize must fail once the sign-in is declined');
+  assert.equal(ctx.browserOpens() - opensAfterLogin, 1, 'a declined sign-in must not be retried with a second browser');
 });
 
 test('login with a valid saved sign-in opens no browser and still prints the success line', { skip: spyNeedsPosix }, async (t) => {
