@@ -27,6 +27,8 @@ For stdio-only MCP hosts (or when using a package-based MCP directory), run the 
 
 When started without a TTY (or with `--mcp`), `foragent` connects to `https://foragent.io/mcp` over Streamable HTTP and completes standard OAuth 2.1 sign-in in your browser on first run.
 
+Run `npx foragent login` once in a terminal to sign in ahead of time. The bridge then starts without opening a browser, which helps if your MCP host has a short startup timeout.
+
 ## Install the Official Agent Skill
 
 ```bash
@@ -39,6 +41,7 @@ npx skills add seankwon816/foragent-skills
 npx foragent            # Show setup instructions in an interactive terminal
 npx -y foragent --mcp   # Start the stdio-to-Streamable-HTTP MCP bridge
 npx foragent help       # Show usage and links
+npx foragent login      # Sign in now so the bridge starts without a browser
 npx foragent logout     # Clear cached OAuth credentials on this computer
 npx foragent --version  # Print package version
 ```
