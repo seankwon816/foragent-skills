@@ -14,13 +14,15 @@ function sendJson(res, status, body, headers = {}) {
 }
 
 export async function startFakeForAgent() {
-  const counts = { requests: 0, register: 0, authorize: 0, codeExchange: 0, refresh: 0, initialize: 0 };
+  const counts = { requests: 0, register: 0, authorize: 0, codeExchange: 0, refresh: 0, initialize: 0, delete: 0 };
   const clients = new Set();
   const codes = new Map();
   const accessTokens = new Set();
   const refreshTokens = new Map();
   const secrets = new Set();
   let decline = false;
+  let mcpHandler = null;
+  let sessionSeq = 0;
 
   const issue = (prefix) => {
     const value = `${prefix}_${randomBytes(12).toString('hex')}`;
@@ -130,7 +132,24 @@ export async function startFakeForAgent() {
         });
         return;
       }
+      if (mcpHandler) {
+        let parsed = null;
+        if (body) {
+          try { parsed = JSON.parse(body); } catch {}
+        }
+        const handled = await mcpHandler({
+          req,
+          res,
+          body,
+          message: parsed,
+          sessionId: req.headers['mcp-session-id'] || null,
+          sendJson: (status, payload, headers) => sendJson(res, status, payload, headers),
+          nextSessionId: () => `fake-session-${++sessionSeq}`,
+        });
+        if (handled !== false) return;
+      }
       if (req.method === 'DELETE') {
+        counts.delete += 1;
         res.writeHead(204);
         res.end();
         return;
@@ -173,6 +192,17 @@ export async function startFakeForAgent() {
     counts,
     declineSignIn() {
       decline = true;
+    },
+    issueAccessToken() {
+      const token = issue('access');
+      accessTokens.add(token);
+      return token;
+    },
+    setMcpHandler(fn) {
+      mcpHandler = fn;
+    },
+    resetMcpHandler() {
+      mcpHandler = null;
     },
     isClient: (value) => clients.has(value),
     isAccessToken: (value) => accessTokens.has(value),
