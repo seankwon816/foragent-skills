@@ -369,46 +369,67 @@ test('(c) 502/503/504 and network errors retry only safe methods/tools; unsafe m
   }
 });
 
-test('(d) timeouts exceed server max + 15s and return one error with request id without retrying', async (t) => {
+test('(d) timeouts match safe vs unsafe rules and return distinct messages without retrying', async (t) => {
   assert.equal(typeof bridgeModule.timeoutMsFor, 'function', 'timeoutMsFor must be exported');
-  // Cite server lines:
+  // Safe requests: server limit + 15s (at least 30s)
   // foragent_listen: remote-lines.server.ts:26 REMOTE_LISTEN_WINDOW_MS=90_000 (+15s = 105s)
-  assert.ok(bridgeModule.timeoutMsFor(toolCall(1, 'foragent_listen')) >= 105_000);
+  assert.equal(bridgeModule.timeoutMsFor(toolCall(1, 'foragent_listen')), 105_000);
   // foragent_wait_for_next_message: remote-ring-queue.server.ts:27 WAITER_HEARD_MS=60_000 (+15s = 75s; WAIT_MAX_S=50)
-  assert.ok(bridgeModule.timeoutMsFor(toolCall(1, 'foragent_wait_for_next_message')) >= 75_000);
+  assert.equal(bridgeModule.timeoutMsFor(toolCall(1, 'foragent_wait_for_next_message')), 75_000);
   // foragent_wait_for_wake: remote-wait-for-wake.server.ts:22 WAKE_WAIT_MAX_MS=50_000 (+15s = 65s)
-  assert.ok(bridgeModule.timeoutMsFor(toolCall(1, 'foragent_wait_for_wake')) >= 65_000);
-  // foragent_send_reply: remote-first-call.server.ts:306 APP_PLACES_CALL_MS=30_000 (+15s = 45s)
-  assert.ok(bridgeModule.timeoutMsFor(toolCall(1, 'foragent_send_reply')) >= 45_000);
-  // foragent_call: remote-ring-queue.server.ts:29 ADMITTED_PLACING_MS=30_000 (+15s = 45s)
-  assert.ok(bridgeModule.timeoutMsFor(toolCall(1, 'foragent_call')) >= 45_000);
-  // Default (no server hold loop) >= 30s
-  assert.ok(bridgeModule.timeoutMsFor({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) >= 30_000);
+  assert.equal(bridgeModule.timeoutMsFor(toolCall(1, 'foragent_wait_for_wake')), 65_000);
+  assert.equal(bridgeModule.timeoutMsFor(INIT_REQUEST), 30_000);
+  assert.equal(bridgeModule.timeoutMsFor({ jsonrpc: '2.0', id: 1, method: 'tools/list' }), 30_000);
+  assert.equal(bridgeModule.timeoutMsFor(toolCall(1, 'foragent_get_room')), 30_000);
+  assert.equal(bridgeModule.timeoutMsFor(toolCall(1, 'foragent_list_my_agents')), 30_000);
+  assert.equal(bridgeModule.timeoutMsFor(toolCall(1, 'foragent_doctor')), 30_000);
+
+  // Every non-safe request gets 120s so only a hung connection trips it
+  for (const payload of [
+    toolCall(1, 'foragent_call', { to: '@06', message: 'hi' }),
+    toolCall(1, 'foragent_send', { message: 'hello' }),
+    toolCall(1, 'foragent_send_reply', { message: 'reply' }),
+    toolCall(1, 'foragent_close_room'),
+    toolCall(1, 'foragent_unknown_tool'),
+    { jsonrpc: '2.0', id: 1, method: 'custom/other' },
+  ]) {
+    assert.equal(bridgeModule.timeoutMsFor(payload), 120_000, `expected 120s for ${JSON.stringify(payload)}`);
+  }
 
   const { fake, bridge } = await setup(t, {
     bridgeOptions: {
-      timeouts: { defaultMs: 120, tools: { foragent_listen: 150 } },
+      timeouts: { defaultMs: 120, unsafeMs: 150, tools: { foragent_listen: 150 } },
       transientBackoffMs: [10, 20],
       retryJitterMs: 0,
     },
   });
 
   let listenPosts = 0;
+  let callPosts = 0;
   fake.setMcpHandler(({ req, message }) => {
     if (req.method !== 'POST') return false;
     if (message?.params?.name === 'foragent_listen') {
       listenPosts += 1;
-      // Hang forever until client aborts
-      return true;
+      return true; // hang until client aborts
+    }
+    if (message?.params?.name === 'foragent_call') {
+      callPosts += 1;
+      return true; // hang until client aborts
     }
     return false;
   });
 
   bridge.send(toolCall(50, 'foragent_listen'));
-  const res = await bridge.waitForId(50, 2_000);
-  assert.equal(listenPosts, 1, 'timed out request must not be retried');
-  assert.equal(res.id, 50);
-  assert.equal(res.error?.message, 'Request timed out.');
+  const safeTimeout = await bridge.waitForId(50, 2_000);
+  assert.equal(listenPosts, 1, 'timed out safe request must not be retried');
+  assert.equal(safeTimeout.id, 50);
+  assert.equal(safeTimeout.error?.message, 'Request timed out.');
+
+  bridge.send(toolCall(51, 'foragent_call', { to: '@06', message: 'hi' }));
+  const unsafeTimeout = await bridge.waitForId(51, 2_000);
+  assert.equal(callPosts, 1, 'timed out unsafe request must not be retried');
+  assert.equal(unsafeTimeout.id, 51);
+  assert.equal(unsafeTimeout.error?.message, 'Request timed out. It may have gone through, so check before you retry.');
 });
 
 test('(e) host cancel POSTs notifications/cancelled first, aborts N after, and writes nothing for N', async (t) => {

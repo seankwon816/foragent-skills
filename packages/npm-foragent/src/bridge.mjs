@@ -11,6 +11,9 @@ const TRANSIENT_STATUSES = new Set([502, 503, 504]);
 const TRANSIENT_BACKOFF_MS = [500, 1_500];
 const TRANSIENT_JITTER_MS = 250;
 
+const SAFE_TIMEOUT_MESSAGE = 'Request timed out.';
+const UNSAFE_TIMEOUT_MESSAGE = 'Request timed out. It may have gone through, so check before you retry.';
+
 const SAFE_METHODS = new Set(['initialize', 'tools/list']);
 const SAFE_TOOLS = new Set([
   'foragent_listen',
@@ -21,9 +24,14 @@ const SAFE_TOOLS = new Set([
   'foragent_doctor',
 ]);
 
-// Every request timeout is at least the server's longest hold or window for that tool plus 15 s.
+// Safe requests keep their server limit + 15 s (at least 30 s).
+// Every other request gets 120 s so only a hung connection trips it (a false timeout invites a duplicate):
+//   foragent_send_reply: remote-first-call.server.ts:306 APP_PLACES_CALL_MS = 30_000 (remote-reply.server.ts:77)
+//   foragent_call: remote-ring-queue.server.ts:29 ADMITTED_PLACING_MS = 30_000
+//   foragent_send, foragent_close_room, unknown tools, other methods: no server hold loop
 export const DEFAULT_TIMEOUTS_MS = Object.freeze({
   defaultMs: 30_000,
+  unsafeMs: 120_000,
   cancelMs: 5_000,
   deleteMs: 1_000,
   shutdownDrainMs: 500,
@@ -34,39 +42,41 @@ export const DEFAULT_TIMEOUTS_MS = Object.freeze({
     foragent_wait_for_next_message: 75_000,
     // remote-wait-for-wake.server.ts:22 WAKE_WAIT_MAX_MS = 50_000 (+15 s)
     foragent_wait_for_wake: 65_000,
-    // remote-first-call.server.ts:306 APP_PLACES_CALL_MS = 30_000 (+15 s; remote-reply.server.ts:77)
-    foragent_send_reply: 45_000,
-    // remote-ring-queue.server.ts:29 ADMITTED_PLACING_MS = 30_000 (+15 s)
-    foragent_call: 45_000,
   }),
 });
+
+function isSafeItem(item) {
+  if (!item || typeof item !== 'object') return false;
+  if (SAFE_METHODS.has(item.method)) return true;
+  if (item.method === 'tools/call') return SAFE_TOOLS.has(item.params?.name);
+  return false;
+}
 
 export function isSafeToRetry(payload) {
   const items = Array.isArray(payload) ? payload : [payload];
   if (items.length === 0) return false;
-  return items.every((item) => {
-    if (!item || typeof item !== 'object') return false;
-    if (SAFE_METHODS.has(item.method)) return true;
-    if (item.method === 'tools/call') return SAFE_TOOLS.has(item.params?.name);
-    return false;
-  });
+  return items.every(isSafeItem);
 }
 
 export function timeoutMsFor(payload, timeouts = DEFAULT_TIMEOUTS_MS) {
   const defaultMs = timeouts?.defaultMs ?? DEFAULT_TIMEOUTS_MS.defaultMs;
+  const unsafeMs = timeouts?.unsafeMs ?? DEFAULT_TIMEOUTS_MS.unsafeMs;
   const cancelMs = timeouts?.cancelMs ?? DEFAULT_TIMEOUTS_MS.cancelMs;
   const toolMap = { ...DEFAULT_TIMEOUTS_MS.tools, ...(timeouts?.tools || {}) };
   const items = Array.isArray(payload) ? payload : [payload];
   if (items.length === 0) return defaultMs;
   if (items.every((item) => item?.method === 'notifications/cancelled')) return cancelMs;
-  let maxMs = defaultMs;
+  let maxMs = 0;
   for (const item of items) {
-    if (item?.method === 'tools/call') {
-      const name = item.params?.name;
-      if (typeof name === 'string' && typeof toolMap[name] === 'number' && toolMap[name] > maxMs) {
-        maxMs = toolMap[name];
-      }
+    let itemMs;
+    if (isSafeItem(item)) {
+      const name = item.method === 'tools/call' ? item.params?.name : null;
+      itemMs = (typeof name === 'string' && typeof toolMap[name] === 'number') ? toolMap[name] : defaultMs;
+    } else {
+      const name = item?.method === 'tools/call' ? item.params?.name : null;
+      itemMs = (typeof name === 'string' && typeof timeouts?.tools?.[name] === 'number') ? timeouts.tools[name] : unsafeMs;
     }
+    if (itemMs > maxMs) maxMs = itemMs;
   }
   return maxMs;
 }
@@ -255,7 +265,7 @@ function awaitOrAbort(promise, op) {
   });
 }
 
-async function fetchWithTimeout(url, init, timeoutMs, op) {
+async function fetchWithTimeout(url, init, timeoutMs, op, timeoutMessage = SAFE_TIMEOUT_MESSAGE) {
   if (op.isAllCancelled()) {
     const abortErr = new Error('Aborted');
     abortErr.bridgeAbort = true;
@@ -294,7 +304,7 @@ async function fetchWithTimeout(url, init, timeoutMs, op) {
       throw abortErr;
     }
     if (timedOut) {
-      const timeoutErr = new Error('Request timed out.');
+      const timeoutErr = new Error(timeoutMessage);
       timeoutErr.bridgeTimeout = true;
       throw timeoutErr;
     }
@@ -481,6 +491,7 @@ export async function runStdioBridge({
     const isInit = findInitializeRequest(payload) !== null;
     const safeToRetry = isSafeToRetry(payload);
     const timeoutMs = timeoutMsFor(payload, timeouts);
+    const timeoutMessage = safeToRetry ? SAFE_TIMEOUT_MESSAGE : UNSAFE_TIMEOUT_MESSAGE;
 
     let authRefreshed = false;
     let rateLimitRetries = 0;
@@ -508,6 +519,7 @@ export async function runStdioBridge({
           { method: 'POST', headers, body: JSON.stringify(payload) },
           timeoutMs,
           op,
+          timeoutMessage,
         );
       } catch (err) {
         if (err?.bridgeAbort || op.isAllCancelled()) return;
@@ -655,7 +667,7 @@ export async function runStdioBridge({
       } catch (err) {
         if (attempt.isOpAborted() || err?.bridgeAbort || op.isAllCancelled()) return;
         if (attempt.isTimedOut() || err?.bridgeTimeout) {
-          const timeoutErr = new Error('Request timed out.');
+          const timeoutErr = new Error(timeoutMessage);
           timeoutErr.bridgeTimeout = true;
           throw timeoutErr;
         }
