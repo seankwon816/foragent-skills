@@ -740,3 +740,194 @@ test('(g2) lost session on session_not_supported re-initializes once, retries sa
   assert.equal(unsafeRes.id, 91);
   assert.equal(unsafeRes.error?.message, 'Session expired. Retry this request.');
 });
+
+test('(g3) cancelled 404 waiter + failed shared re-initialize keeps bridge alive and answers other requests', async (t) => {
+  const { fake, bridge } = await setup(t, {
+    bridgeOptions: { transientBackoffMs: [20, 20], retryJitterMs: 0, transientJitterMs: 0 },
+  });
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  let inits = 0;
+  let initializedResolve;
+  const firstInitialized = new Promise((resolve) => { initializedResolve = resolve; });
+  let reinitStartedResolve;
+  const reinitStarted = new Promise((resolve) => { reinitStartedResolve = resolve; });
+  let secondInitMode = 'fast-500';
+
+  fake.setMcpHandler(async ({ req, res, message, sessionId, sendJson }) => {
+    if (req.method !== 'POST') return false;
+    if (message?.method === 'initialize') {
+      inits += 1;
+      if (inits === 1) {
+        sendJson(200, {
+          jsonrpc: '2.0',
+          id: message.id,
+          result: { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'io.foragent/foragent', version: '1.0.0' } },
+        }, { 'Mcp-Session-Id': 'S1' });
+        return;
+      }
+      if (secondInitMode === 'delayed-500') {
+        reinitStartedResolve();
+        await sleep(200);
+      }
+      sendJson(500, { jsonrpc: '2.0', error: { code: -32603, message: 'Internal server error' }, id: null });
+      return;
+    }
+    if (message?.method === 'notifications/initialized') {
+      initializedResolve();
+      res.writeHead(202);
+      res.end();
+      return;
+    }
+    if (message?.method === 'notifications/cancelled') {
+      await sleep(300);
+      res.writeHead(202);
+      res.end();
+      return;
+    }
+    if (message?.method === 'tools/list') {
+      await sleep(450);
+      sendJson(200, { jsonrpc: '2.0', id: message.id, result: { tools: [] } });
+      return;
+    }
+    if (message?.id === 5 && sessionId === 'S1') {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.write('{');
+      await sleep(200);
+      res.end('"jsonrpc":"2.0","error":{"code":-32001,"message":"Session not found"},"id":null}');
+      return;
+    }
+    if (message?.id === 6 && sessionId === 'S1') {
+      sendJson(404, { jsonrpc: '2.0', error: { code: -32001, message: 'Session not found' }, id: null });
+      return;
+    }
+    if (message?.id === 7 && sessionId === 'S1') {
+      await sleep(60);
+      sendJson(404, { jsonrpc: '2.0', error: { code: -32001, message: 'Session not found' }, id: null });
+      return;
+    }
+    sendJson(200, okToolResult(message.id, { ok: true }));
+  });
+
+  bridge.send(INIT_REQUEST);
+  await bridge.waitForId(1);
+  bridge.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  await firstInitialized;
+
+  // Part A (probe P1): cancel id 5 while its 404 body is read, while tools/list id 9 is in flight
+  bridge.send({ jsonrpc: '2.0', id: 9, method: 'tools/list', params: {} });
+  bridge.send(toolCall(5, 'foragent_get_room'));
+  await sleep(60);
+  bridge.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 5, reason: 'esc' } });
+
+  const listRes = await bridge.waitForId(9, 3_000);
+  assert.equal(listRes.error, undefined);
+  assert.deepEqual(listRes.result, { tools: [] });
+  assert.equal(bridge.child.exitCode, null, 'bridge must stay alive');
+  assert.equal(bridge.messages.filter((m) => m.id === 9).length, 1);
+  assert.equal(bridge.messages.filter((m) => m.id === 5).length, 0);
+
+  // Part B: id 6 and id 7 both carry S1; id 6 starts shared re-initialize, id 7 waits on it, host cancels id 6 mid-reinit
+  secondInitMode = 'delayed-500';
+  bridge.send(toolCall(6, 'foragent_get_room'));
+  bridge.send(toolCall(7, 'foragent_get_room'));
+  await reinitStarted;
+  await sleep(90);
+  bridge.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 6, reason: 'esc' } });
+
+  const waiterRes = await bridge.waitForId(7, 3_000);
+  assert.equal(waiterRes.id, 7);
+  assert.equal(waiterRes.error?.code, -32001);
+  assert.equal(bridge.child.exitCode, null, 'bridge must stay alive after failed shared re-initialize');
+  assert.equal(bridge.messages.filter((m) => m.id === 6).length, 0);
+  assert.equal(bridge.messages.filter((m) => m.id === 7).length, 1);
+
+  // Bridge still handles subsequent requests
+  bridge.send(toolCall(10, 'foragent_doctor'));
+  const afterRes = await bridge.waitForId(10, 3_000);
+  assert.equal(afterRes.error, undefined);
+});
+
+test('(h) SSE result then stream break, SSE result then timeout, and partial SSE batch answer each id once', async (t) => {
+  const { fake, bridge } = await setup(t, {
+    bridgeOptions: {
+      timeouts: { defaultMs: 180, unsafeMs: 180 },
+      transientBackoffMs: [10, 20],
+      retryJitterMs: 0,
+      transientJitterMs: 0,
+    },
+  });
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  fake.setMcpHandler(async ({ req, res, message, sendJson }) => {
+    if (req.method !== 'POST') return false;
+    if (Array.isArray(message)) {
+      const [first] = message;
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(`event: message\ndata: ${JSON.stringify(okToolResult(first.id, { ok: true, id: first.id }))}\n\n`);
+      if (first.id === 103) {
+        await sleep(50);
+        res.socket.destroy();
+      }
+      // For id 105 batch, leave open until timeout
+      return true;
+    }
+    if (message?.id === 101) {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(`event: message\ndata: ${JSON.stringify(okToolResult(101, { ok: true, id: 101 }))}\n\n`);
+      await sleep(50);
+      res.socket.destroy();
+      return true;
+    }
+    if (message?.id === 102) {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(`event: message\ndata: ${JSON.stringify(okToolResult(102, { ok: true, id: 102 }))}\n\n`);
+      // Stay open past timeout
+      return true;
+    }
+    sendJson(200, okToolResult(message.id, { ok: true }));
+  });
+
+  // 1) Result then stream break -> exactly 1 response for id 101
+  bridge.send(toolCall(101, 'foragent_send', { message: 'hi' }));
+  await bridge.waitForId(101);
+  await sleep(150);
+  const res101 = bridge.messages.filter((m) => m.id === 101);
+  assert.equal(res101.length, 1);
+  assert.equal(res101[0].error, undefined);
+
+  // 2) Result then timeout -> exactly 1 response for id 102
+  bridge.send(toolCall(102, 'foragent_send', { message: 'hi' }));
+  await bridge.waitForId(102);
+  await sleep(280);
+  const res102 = bridge.messages.filter((m) => m.id === 102);
+  assert.equal(res102.length, 1);
+  assert.equal(res102[0].error, undefined);
+
+  // 3) Batch where id 103 is answered and id 104 is not before stream break -> 1 answer each
+  bridge.send([
+    toolCall(103, 'foragent_doctor'),
+    toolCall(104, 'foragent_list_my_agents'),
+  ]);
+  await bridge.waitFor((msgs) => msgs.some((m) => m.id === 103) && msgs.some((m) => m.id === 104));
+  await sleep(100);
+  const res103 = bridge.messages.filter((m) => m.id === 103);
+  const res104 = bridge.messages.filter((m) => m.id === 104);
+  assert.equal(res103.length, 1);
+  assert.equal(res103[0].error, undefined);
+  assert.equal(res104.length, 1);
+  assert.ok(res104[0].error);
+
+  // 4) Batch where id 105 is answered and id 106 is not before timeout -> 1 answer each
+  bridge.send([
+    toolCall(105, 'foragent_doctor'),
+    toolCall(106, 'foragent_list_my_agents'),
+  ]);
+  await bridge.waitFor((msgs) => msgs.some((m) => m.id === 105) && msgs.some((m) => m.id === 106));
+  await sleep(100);
+  const res105 = bridge.messages.filter((m) => m.id === 105);
+  const res106 = bridge.messages.filter((m) => m.id === 106);
+  assert.equal(res105.length, 1);
+  assert.equal(res105[0].error, undefined);
+  assert.equal(res106.length, 1);
+  assert.equal(res106[0].error?.message, 'Request timed out.');
+});

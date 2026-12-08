@@ -185,6 +185,7 @@ function containsSessionNotSupported(msg) {
 
 function createOperation(requestIds) {
   const cancelledIds = new Set();
+  const answeredIds = new Set();
   const abortListeners = new Set();
   let aborted = false;
   let shutdown = false;
@@ -193,9 +194,13 @@ function createOperation(requestIds) {
     requestIds,
     isShutdown: () => shutdown,
     isRequestCancelled: (id) => shutdown || cancelledIds.has(id),
+    isRequestAnswered: (id) => answeredIds.has(id),
     isAllCancelled: () => shutdown || (requestIds.length > 0 && requestIds.every((id) => cancelledIds.has(id))),
     markCancelled(id) {
       cancelledIds.add(id);
+    },
+    markAnswered(id) {
+      if (id !== undefined && id !== null) answeredIds.add(id);
     },
     onAbort(fn) {
       if (aborted) {
@@ -385,7 +390,8 @@ export async function runStdioBridge({
 
   function emitErrorForRequests(op, code, message, data) {
     for (const id of op.requestIds) {
-      if (!op.isRequestCancelled(id)) {
+      if (!op.isRequestCancelled(id) && !op.isRequestAnswered(id)) {
+        op.markAnswered(id);
         writeErrorResponse(id, code, message, data);
       }
     }
@@ -397,7 +403,6 @@ export async function runStdioBridge({
       try {
         const parsed = JSON.parse(text);
         if (Array.isArray(parsed)) {
-          const answered = new Set();
           for (const item of parsed) {
             if (
               item
@@ -406,18 +411,16 @@ export async function runStdioBridge({
               && item.id !== undefined
               && op.requestIds.includes(item.id)
             ) {
-              if (!op.isRequestCancelled(item.id)) writeStdoutMessage(item);
-              answered.add(item.id);
+              if (!op.isRequestCancelled(item.id) && !op.isRequestAnswered(item.id)) {
+                op.markAnswered(item.id);
+                writeStdoutMessage(item);
+              }
             }
           }
           const fallbackErr = parsed.find((item) => item?.jsonrpc === '2.0' && item.error && typeof item.error === 'object')?.error;
           const fallbackCode = typeof fallbackErr?.code === 'number' ? fallbackErr.code : -32000;
           const fallbackMessage = typeof fallbackErr?.message === 'string' ? fallbackErr.message : `Remote MCP HTTP ${status}`;
-          for (const id of op.requestIds) {
-            if (!answered.has(id) && !op.isRequestCancelled(id)) {
-              writeErrorResponse(id, fallbackCode, fallbackMessage, fallbackErr?.data);
-            }
-          }
+          emitErrorForRequests(op, fallbackCode, fallbackMessage, fallbackErr?.data);
           return;
         }
         if (parsed && typeof parsed === 'object' && parsed.jsonrpc === '2.0' && parsed.error && typeof parsed.error === 'object') {
@@ -434,6 +437,7 @@ export async function runStdioBridge({
   }
 
   async function resetSession(failedSessionId, op) {
+    if (op.isAllCancelled()) return false;
     if (sessionId && sessionId !== failedSessionId) return true;
     if (sessionId === failedSessionId) sessionId = null;
     if (!savedInitializePayload) return false;
@@ -456,20 +460,20 @@ export async function runStdioBridge({
           { suppressOutput: true, allowSessionReset: false },
         );
         return true;
-      })().finally(() => {
-        inflightOps.delete(reinitOp);
-        reinitInFlight = null;
-      });
+      })()
+        .catch((err) => {
+          log(err instanceof Error ? err.message : String(err));
+          return false;
+        })
+        .finally(() => {
+          inflightOps.delete(reinitOp);
+          reinitInFlight = null;
+        });
     }
 
-    try {
-      const outcome = await awaitOrAbort(reinitInFlight, op);
-      if (outcome.aborted) return false;
-      return outcome.value === true;
-    } catch (err) {
-      log(err instanceof Error ? err.message : String(err));
-      return false;
-    }
+    const outcome = await awaitOrAbort(reinitInFlight, op);
+    if (outcome.aborted) return false;
+    return outcome.value === true;
   }
 
   async function handleLostSession(sentSessionId, op, safeToRetry, suppressOutput) {
@@ -556,8 +560,12 @@ export async function runStdioBridge({
           emitErrorForRequests(op, code, message, msg.error.data);
           return;
         }
-        if (msg.id !== undefined && op.isRequestCancelled(msg.id)) return;
-        if (op.isAllCancelled()) return;
+        if (msg.id !== undefined && msg.id !== null) {
+          if (op.isRequestCancelled(msg.id) || op.isRequestAnswered(msg.id)) return;
+          op.markAnswered(msg.id);
+        } else if (op.isAllCancelled()) {
+          return;
+        }
         emittedAny = true;
         writeStdoutMessage(msg);
       };
