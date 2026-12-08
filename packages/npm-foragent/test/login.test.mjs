@@ -184,6 +184,7 @@ test('after login, the bridge answers initialize and opens the browser 0 times',
   const ctx = await setup(t);
   assert.equal((await ctx.login()).code, 0);
   assert.equal(ctx.browserOpens(), 1);
+  const initBeforeBridge = ctx.fake.counts.initialize;
 
   const bridge = await bridgeInitialize(ctx.env, ctx.fake.mcpUrl);
   assertNoSecrets(ctx.fake, bridge.stderr);
@@ -193,22 +194,102 @@ test('after login, the bridge answers initialize and opens the browser 0 times',
   assert.doesNotMatch(bridge.stderr, /Sign in to ForAgent/);
   assert.equal(ctx.fake.counts.authorize, 1);
   assert.equal(ctx.fake.counts.register, 1);
-  assert.equal(ctx.fake.counts.initialize, 1);
+  assert.equal(ctx.fake.counts.initialize, initBeforeBridge + 1);
 });
 
 test('login with a valid saved sign-in opens no browser and still prints the success line', { skip: spyNeedsPosix }, async (t) => {
   const ctx = await setup(t);
   assert.equal((await ctx.login()).code, 0);
   const saved = readFileSync(ctx.storePath, 'utf8');
-  const requests = ctx.fake.counts.requests;
+  const initBefore = ctx.fake.counts.initialize;
+  const authorizeBefore = ctx.fake.counts.authorize;
+  const registerBefore = ctx.fake.counts.register;
+  const refreshBefore = ctx.fake.counts.refresh;
 
   const again = await ctx.login();
   assert.equal(again.code, 0);
   assert.equal(again.stdout, `${SIGNED_IN}\n`);
   assert.equal(again.stderr, '');
   assert.equal(ctx.browserOpens(), 1);
-  assert.equal(ctx.fake.counts.requests, requests);
+  assert.equal(ctx.fake.counts.initialize, initBefore + 1, 'login must verify a saved sign-in with one initialize');
+  assert.equal(ctx.fake.counts.authorize, authorizeBefore);
+  assert.equal(ctx.fake.counts.register, registerBefore);
+  assert.equal(ctx.fake.counts.refresh, refreshBefore);
   assert.ok(readFileSync(ctx.storePath, 'utf8') === saved, 'saved sign-in is unchanged');
+});
+
+test('login replaces a revoked saved sign-in via browser sign-in', { skip: spyNeedsPosix }, async (t) => {
+  const ctx = await setup(t);
+  assert.equal((await ctx.login()).code, 0);
+  const before = JSON.parse(readFileSync(ctx.storePath, 'utf8'))[storeKey(ctx.fake.mcpUrl)];
+  assert.ok(before?.expiresAt > Date.now(), 'saved sign-in is unexpired');
+
+  ctx.fake.revokeAllTokens();
+  const initBefore = ctx.fake.counts.initialize;
+  const result = await ctx.login();
+  assertNoSecrets(ctx.fake, result.stdout, result.stderr);
+  assert.equal(result.code, 0);
+  assert.equal(result.stdout, `${SIGNED_IN}\n`);
+  assert.equal(ctx.browserOpens(), 2, 'browser spy opens once for the fresh sign-in');
+  assert.equal(ctx.fake.counts.initialize, initBefore + 1, 'server accepted initialize with the new token');
+
+  const after = JSON.parse(readFileSync(ctx.storePath, 'utf8'))[storeKey(ctx.fake.mcpUrl)];
+  assert.ok(after, 'new sign-in is saved');
+  assert.notEqual(after.accessToken, before.accessToken, 'refused access token is no longer in the store');
+  assert.notEqual(after.refreshToken, before.refreshToken, 'refused refresh token is no longer in the store');
+  assert.ok(ctx.fake.isAccessToken(after.accessToken), 'new access token is active on the server');
+  assert.ok(ctx.fake.isRefreshToken(after.refreshToken), 'new refresh token is active on the server');
+  assert.equal(statSync(ctx.storePath).mode & 0o777, 0o600);
+});
+
+test('login fails cleanly when a revoked saved sign-in is followed by a declined browser sign-in', { skip: spyNeedsPosix }, async (t) => {
+  const ctx = await setup(t);
+  assert.equal((await ctx.login()).code, 0);
+  const before = JSON.parse(readFileSync(ctx.storePath, 'utf8'))[storeKey(ctx.fake.mcpUrl)];
+  assert.ok(before?.expiresAt > Date.now(), 'saved sign-in is unexpired');
+
+  ctx.fake.revokeAllTokens();
+  ctx.fake.declineSignIn();
+  const result = await ctx.login();
+  assertNoSecrets(ctx.fake, result.stdout, result.stderr);
+  assert.notEqual(result.code, 0);
+  assert.equal(result.stdout, '');
+  const errorLines = lines(result.stderr);
+  assert.equal(errorLines[errorLines.length - 1], FAILED);
+  assert.equal(errorLines.filter((line) => line === FAILED).length, 1);
+  assert.equal(ctx.browserOpens(), 2, 'browser spy opens once for the declined re-auth');
+  const after = JSON.parse(readFileSync(ctx.storePath, 'utf8'))[storeKey(ctx.fake.mcpUrl)];
+  assert.equal(ctx.fake.isAccessToken(after?.accessToken), false, 'no active token is saved');
+});
+
+test('login with a saved sign-in keeps the failure line on network and non-401 errors', { skip: spyNeedsPosix }, async (t) => {
+  const ctx = await setup(t);
+  assert.equal((await ctx.login()).code, 0);
+  const saved = readFileSync(ctx.storePath, 'utf8');
+
+  ctx.fake.setMcpHandler(({ req }) => {
+    req.socket.destroy();
+    return true;
+  });
+  const networkFail = await ctx.login();
+  assertNoSecrets(ctx.fake, networkFail.stdout, networkFail.stderr);
+  assert.notEqual(networkFail.code, 0);
+  assert.equal(networkFail.stdout, '');
+  assert.equal(networkFail.stderr, `${FAILED}\n`);
+  assert.equal(ctx.browserOpens(), 1, 'network error does not open the browser');
+  assert.equal(readFileSync(ctx.storePath, 'utf8'), saved, 'saved sign-in is unchanged on network error');
+
+  ctx.fake.setMcpHandler(({ sendJson }) => {
+    sendJson(503, { error: 'temporarily_unavailable' });
+    return true;
+  });
+  const serverFail = await ctx.login();
+  assertNoSecrets(ctx.fake, serverFail.stdout, serverFail.stderr);
+  assert.notEqual(serverFail.code, 0);
+  assert.equal(serverFail.stdout, '');
+  assert.equal(serverFail.stderr, `${FAILED}\n`);
+  assert.equal(ctx.browserOpens(), 1, 'non-401 error does not open the browser');
+  assert.equal(readFileSync(ctx.storePath, 'utf8'), saved, 'saved sign-in is unchanged on non-401 error');
 });
 
 test('with FORAGENT_ACCESS_TOKEN set, login prints one line and leaves the store alone', { skip: spyNeedsPosix }, async (t) => {

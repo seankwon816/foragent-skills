@@ -193,6 +193,10 @@ export async function startFakeForAgent() {
     declineSignIn() {
       decline = true;
     },
+    revokeAllTokens() {
+      accessTokens.clear();
+      refreshTokens.clear();
+    },
     issueAccessToken() {
       const token = issue('access');
       accessTokens.add(token);

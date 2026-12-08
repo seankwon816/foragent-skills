@@ -1,5 +1,18 @@
+import { readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { ForAgentOAuthClient } from './oauth.mjs';
+
+const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+const LOGIN_INITIALIZE_REQUEST = Object.freeze({
+  jsonrpc: '2.0',
+  id: 1,
+  method: 'initialize',
+  params: {
+    protocolVersion: '2025-03-26',
+    capabilities: {},
+    clientInfo: { name: 'foragent', version: pkg.version },
+  },
+});
 
 const log = (msg) => process.stderr.write(`[foragent] ${msg}\n`);
 
@@ -110,10 +123,120 @@ function createBridgeOAuthClient({ mcpUrl, storePath } = {}) {
   return { targetUrl, oauth: new ForAgentOAuthClient(targetUrl, { storePath, log }) };
 }
 
-// Runs the bridge's start-up sign-in once, so a bridge started later finds it saved.
-export async function signIn({ mcpUrl, storePath } = {}) {
-  const { oauth } = createBridgeOAuthClient({ mcpUrl, storePath });
-  await oauth.ensureAccessToken();
+function buildMcpHeaders(token, { sessionId = null, protocolVersion = null } = {}) {
+  const headers = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json, text/event-stream',
+    Authorization: `Bearer ${token}`,
+  };
+  if (sessionId) headers['Mcp-Session-Id'] = sessionId;
+  if (protocolVersion) headers['MCP-Protocol-Version'] = protocolVersion;
+  return headers;
+}
+
+async function deleteMcpSession(targetUrl, token, sessionId, deleteMs = DEFAULT_TIMEOUTS_MS.deleteMs) {
+  if (!sessionId || !token) return;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), deleteMs);
+    timer.unref?.();
+    try {
+      await fetch(targetUrl, {
+        method: 'DELETE',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Mcp-Session-Id': sessionId,
+        },
+        signal: controller.signal,
+      }).catch(() => {});
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    // Best-effort session teardown.
+  }
+}
+
+// Runs the bridge's start-up sign-in and confirms the server accepts it with one MCP initialize.
+export async function signIn({ mcpUrl, storePath, timeouts = DEFAULT_TIMEOUTS_MS } = {}) {
+  const { targetUrl, oauth } = createBridgeOAuthClient({ mcpUrl, storePath });
+  const op = createOperation([LOGIN_INITIALIZE_REQUEST.id]);
+  const timeoutMs = timeoutMsFor(LOGIN_INITIALIZE_REQUEST, timeouts);
+  const deleteMs = timeouts?.deleteMs ?? DEFAULT_TIMEOUTS_MS.deleteMs;
+
+  let authRefreshed = !oauth.getCachedAccessToken();
+  let sessionId = null;
+  let token = await oauth.ensureAccessToken();
+
+  try {
+    while (true) {
+      const attempt = await fetchWithTimeout(
+        targetUrl,
+        {
+          method: 'POST',
+          headers: buildMcpHeaders(token),
+          body: JSON.stringify(LOGIN_INITIALIZE_REQUEST),
+        },
+        timeoutMs,
+        op,
+        SAFE_TIMEOUT_MESSAGE,
+      );
+
+      try {
+        const { response } = attempt;
+
+        if (response.status === 401 && !authRefreshed) {
+          authRefreshed = true;
+          const wwwAuth = response.headers.get('www-authenticate');
+          await response.text().catch(() => '');
+          attempt.cleanup();
+          token = await oauth.ensureAccessToken({ forceRefresh: true, wwwAuthenticate: wwwAuth });
+          continue;
+        }
+
+        sessionId = response.headers.get('mcp-session-id') || null;
+
+        if (!response.ok) {
+          await response.text().catch(() => '');
+          throw new Error(`Remote MCP HTTP ${response.status}`);
+        }
+
+        const contentType = (response.headers.get('content-type') || '').toLowerCase();
+        let accepted = false;
+        const inspect = (msg) => {
+          if (Array.isArray(msg)) {
+            for (const item of msg) inspect(item);
+            return;
+          }
+          if (!msg || typeof msg !== 'object') return;
+          if (msg.error) {
+            throw new Error(typeof msg.error.message === 'string' ? msg.error.message : 'ForAgent bridge request failed');
+          }
+          if (msg.id === LOGIN_INITIALIZE_REQUEST.id && 'result' in msg) {
+            accepted = true;
+          }
+        };
+
+        if (contentType.includes('text/event-stream')) {
+          await forwardSseBody(response, inspect);
+        } else {
+          const text = await response.text();
+          if (text.trim()) {
+            inspect(JSON.parse(text));
+          }
+        }
+
+        if (!accepted) {
+          throw new Error('ForAgent server did not accept initialize.');
+        }
+        return;
+      } finally {
+        attempt.cleanup();
+      }
+    }
+  } finally {
+    await deleteMcpSession(targetUrl, token, sessionId, deleteMs);
+  }
 }
 
 function writeStdoutMessage(msg) {
@@ -513,13 +636,10 @@ export async function runStdioBridge({
       if (op.isAllCancelled()) return;
 
       const sentSessionId = (!skipSessionHeader && !isInit && sessionId) ? sessionId : null;
-      const headers = {
-        'Content-Type': 'application/json',
-        Accept: 'application/json, text/event-stream',
-        Authorization: `Bearer ${token}`,
-      };
-      if (sentSessionId) headers['Mcp-Session-Id'] = sentSessionId;
-      if (protocolVersion && !isInit) headers['MCP-Protocol-Version'] = protocolVersion;
+      const headers = buildMcpHeaders(token, {
+        sessionId: sentSessionId,
+        protocolVersion: !isInit ? protocolVersion : null,
+      });
 
       let attempt;
       try {
@@ -788,27 +908,6 @@ export async function runStdioBridge({
   ]);
 
   if (sessionId) {
-    try {
-      const token = oauth.getCachedAccessToken();
-      if (token) {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), deleteMs);
-        timer.unref?.();
-        try {
-          await fetch(targetUrl, {
-            method: 'DELETE',
-            headers: {
-              Authorization: `Bearer ${token}`,
-              'Mcp-Session-Id': sessionId,
-            },
-            signal: controller.signal,
-          }).catch(() => {});
-        } finally {
-          clearTimeout(timer);
-        }
-      }
-    } catch {
-      // Best-effort session teardown.
-    }
+    await deleteMcpSession(targetUrl, oauth.getCachedAccessToken(), sessionId, deleteMs);
   }
 }
