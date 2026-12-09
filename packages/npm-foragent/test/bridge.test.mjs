@@ -1086,3 +1086,329 @@ test('(j) SSE stream ending normally without answering all ids returns one error
   await bridge.waitForId(15, 1_500);
   assert.equal(bridge.messages.filter((m) => m.id === 14).length, 0);
 });
+
+test('(k1) lost session with SSE re-initialize JSON-RPC error fails reset once, matches JSON error, does not retry safe request', async (t) => {
+  const runScenario = async (mode, trigger) => {
+    const { fake, bridge } = await setup(t, {
+      bridgeOptions: { transientBackoffMs: [10, 20], retryJitterMs: 0, transientJitterMs: 0 },
+    });
+    let validSession = null;
+    let initAfterFirst = 0;
+    let initializedAfterFirst = 0;
+    let safePosts = 0;
+    let firstInitializedResolve;
+    const firstInitialized = new Promise((resolve) => { firstInitializedResolve = resolve; });
+
+    fake.setMcpHandler(({ req, res, message, sessionId, sendJson, nextSessionId }) => {
+      if (req.method !== 'POST') return false;
+      if (message?.method === 'initialize') {
+        if (!validSession) {
+          validSession = nextSessionId();
+          sendJson(200, {
+            jsonrpc: '2.0',
+            id: message.id,
+            result: { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'io.foragent/foragent', version: '1.0.0' } },
+          }, { 'Mcp-Session-Id': validSession });
+          return;
+        }
+        initAfterFirst += 1;
+        assert.equal(sessionId, null, 're-initialize must not send the stale Mcp-Session-Id');
+        const errPayload = { jsonrpc: '2.0', id: message.id, error: { code: -32000, message: 'Initialize rejected' } };
+        if (mode === 'sse') {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          res.write(`event: message\ndata: ${JSON.stringify(errPayload)}\n\n`);
+          res.end();
+        } else {
+          sendJson(200, errPayload);
+        }
+        return;
+      }
+      if (message?.method === 'notifications/initialized') {
+        if (validSession === 'expired') {
+          initializedAfterFirst += 1;
+        } else {
+          firstInitializedResolve();
+        }
+        res.writeHead(202);
+        res.end();
+        return;
+      }
+      if (message?.params?.name === 'foragent_get_room') {
+        safePosts += 1;
+        if (sessionId !== validSession) {
+          if (trigger === 'session_not_supported') {
+            sendJson(200, sessionNotSupportedRpc(message.id));
+          } else {
+            sendJson(404, { jsonrpc: '2.0', error: { code: -32001, message: 'Session not found' }, id: null });
+          }
+          return;
+        }
+        sendJson(200, okToolResult(message.id, { ok: true }));
+        return;
+      }
+      return false;
+    });
+
+    bridge.send(INIT_REQUEST);
+    await bridge.waitForId(1);
+    bridge.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+    await firstInitialized;
+
+    validSession = 'expired';
+    const before = bridge.messages.length;
+    bridge.send(toolCall(110, 'foragent_get_room', { roomId: 'r1' }));
+    const reply = await bridge.waitForId(110, 3_000);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+
+    return {
+      reply,
+      emitted: bridge.messages.slice(before),
+      safePosts,
+      initAfterFirst,
+      initializedAfterFirst,
+    };
+  };
+
+  const sse404 = await runScenario('sse', '404');
+  const json404 = await runScenario('json', '404');
+  assert.equal(sse404.safePosts, 1, 'SSE re-initialize error must not retry safe request');
+  assert.equal(sse404.initAfterFirst, 1, 'SSE re-initialize error must send initialize once');
+  assert.equal(sse404.initializedAfterFirst, 0, 'failed SSE re-initialize must not send notifications/initialized');
+  assert.equal(sse404.emitted.length, 1, 'host must receive a single error');
+  assert.deepEqual(sse404.reply, json404.reply, 'SSE re-initialize error must match JSON re-initialize error');
+  assert.equal(json404.initAfterFirst, 1, 'JSON re-initialize error must send initialize once');
+  assert.equal(json404.safePosts, 1, 'JSON re-initialize error must not retry safe request');
+  assert.equal(json404.initializedAfterFirst, 0);
+  assert.equal(json404.emitted.length, 1);
+
+  const sseSns = await runScenario('sse', 'session_not_supported');
+  const jsonSns = await runScenario('json', 'session_not_supported');
+  assert.equal(sseSns.safePosts, 1, 'SSE re-initialize error on session_not_supported must not retry safe request');
+  assert.equal(sseSns.initAfterFirst, 1, 'SSE re-initialize error on session_not_supported must send initialize once');
+  assert.equal(sseSns.initializedAfterFirst, 0);
+  assert.equal(sseSns.emitted.length, 1);
+  assert.deepEqual(sseSns.reply, jsonSns.reply);
+});
+
+test('(k2) lost session with SSE re-initialize succeeding retries safe request and exposes only the tool result', async (t) => {
+  const { fake, bridge } = await setup(t);
+  let validSession = null;
+  let initCalls = 0;
+  let safePosts = 0;
+  let firstInitializedResolve;
+  const firstInitialized = new Promise((resolve) => { firstInitializedResolve = resolve; });
+
+  fake.setMcpHandler(({ req, res, message, sessionId, sendJson, nextSessionId }) => {
+    if (req.method !== 'POST') return false;
+    if (message?.method === 'initialize') {
+      initCalls += 1;
+      assert.equal(sessionId, null);
+      validSession = nextSessionId();
+      const okInit = {
+        jsonrpc: '2.0',
+        id: message.id,
+        result: { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'io.foragent/foragent', version: '1.0.0' } },
+      };
+      if (initCalls === 1) {
+        sendJson(200, okInit, { 'Mcp-Session-Id': validSession });
+      } else {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Mcp-Session-Id': validSession });
+        res.write(`event: message\ndata: ${JSON.stringify(okInit)}\n\n`);
+        res.end();
+      }
+      return;
+    }
+    if (message?.method === 'notifications/initialized') {
+      if (initCalls === 1) firstInitializedResolve();
+      res.writeHead(202);
+      res.end();
+      return;
+    }
+    if (message?.params?.name === 'foragent_listen') {
+      safePosts += 1;
+      if (sessionId !== validSession) {
+        sendJson(404, { jsonrpc: '2.0', error: { code: -32001, message: 'Session not found' }, id: null });
+        return;
+      }
+      sendJson(200, okToolResult(message.id, { ok: true, session: validSession }));
+      return;
+    }
+    return false;
+  });
+
+  bridge.send(INIT_REQUEST);
+  await bridge.waitForId(1);
+  bridge.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  await firstInitialized;
+  const firstSession = validSession;
+
+  validSession = 'expired';
+  const before = bridge.messages.length;
+  bridge.send(toolCall(120, 'foragent_listen'));
+  const safeRes = await bridge.waitForId(120, 3_000);
+  assert.equal(safeRes.error, undefined);
+  assert.equal(safePosts, 2, 'safe request must retry once after SSE re-initialize succeeds');
+  assert.equal(initCalls, 2);
+  assert.equal(bridge.messages.slice(before).length, 1, 'host must see only the tool result');
+  assert.notEqual(validSession, firstSession);
+  assert.match(safeRes.result.content[0].text, new RegExp(validSession));
+});
+
+test('(k3) non-JSON SSE heartbeat and comment lines are ignored and subsequent events are delivered', async (t) => {
+  const { fake, bridge } = await setup(t);
+
+  fake.setMcpHandler(({ req, res, message }) => {
+    if (req.method !== 'POST') return false;
+    if (message?.id === 130) {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(': keepalive comment\n\n');
+      res.write('data: heartbeat\n\n');
+      res.write('event: ping\ndata: {not-valid-json\n\n');
+      res.write(`event: message\ndata: ${JSON.stringify(okToolResult(130, { ok: true, afterHeartbeat: true }))}\n\n`);
+      res.end();
+      return;
+    }
+    return false;
+  });
+
+  bridge.send(toolCall(130, 'foragent_doctor'));
+  const res = await bridge.waitForId(130, 3_000);
+  assert.equal(res.error, undefined);
+  assert.match(res.result.content[0].text, /"afterHeartbeat":true/);
+});
+
+test('(k4) onMessage throw mid-stream cancels and releases the SSE reader and surfaces the error once', async (t) => {
+  // Part A: live open SSE re-initialize error closes the HTTP stream promptly without hanging until timeout
+  const { fake, bridge } = await setup(t, {
+    bridgeOptions: {
+      timeouts: { defaultMs: 1_500, unsafeMs: 1_500 },
+      transientBackoffMs: [10, 20],
+      retryJitterMs: 0,
+      transientJitterMs: 0,
+    },
+  });
+  let validSession = null;
+  let firstInitializedResolve;
+  const firstInitialized = new Promise((resolve) => { firstInitializedResolve = resolve; });
+  let sseClosedResolve;
+  const sseClosed = new Promise((resolve) => { sseClosedResolve = resolve; });
+  let reinitPosts = 0;
+  let safePosts = 0;
+
+  fake.setMcpHandler(({ req, res, message, sessionId, sendJson, nextSessionId }) => {
+    if (req.method !== 'POST') return false;
+    if (message?.method === 'initialize') {
+      if (!validSession) {
+        validSession = nextSessionId();
+        sendJson(200, {
+          jsonrpc: '2.0',
+          id: message.id,
+          result: { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'io.foragent/foragent', version: '1.0.0' } },
+        }, { 'Mcp-Session-Id': validSession });
+        return;
+      }
+      reinitPosts += 1;
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32000, message: 'Init failed mid-stream' } })}\n\n`);
+      res.on('close', () => {
+        if (!res.writableFinished) sseClosedResolve(Date.now());
+      });
+      // Leave HTTP stream open intentionally to verify reader cancellation tears it down.
+      return true;
+    }
+    if (message?.method === 'notifications/initialized') {
+      firstInitializedResolve();
+      res.writeHead(202);
+      res.end();
+      return;
+    }
+    if (message?.params?.name === 'foragent_get_room') {
+      safePosts += 1;
+      sendJson(404, { jsonrpc: '2.0', error: { code: -32001, message: 'Session not found' }, id: null });
+      return;
+    }
+    return false;
+  });
+
+  bridge.send(INIT_REQUEST);
+  await bridge.waitForId(1);
+  bridge.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  await firstInitialized;
+
+  validSession = 'expired';
+  const startedAt = Date.now();
+  bridge.send(toolCall(140, 'foragent_get_room', { roomId: 'r1' }));
+  const errRes = await bridge.waitForId(140, 1_200);
+  const closedAt = await Promise.race([
+    sseClosed,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('open SSE re-initialize stream was not closed after mid-stream error')), 1_200)),
+  ]);
+  const elapsed = closedAt - startedAt;
+
+  assert.equal(reinitPosts, 1);
+  assert.equal(safePosts, 1);
+  assert.equal(errRes.error?.code, -32001);
+  assert.equal(errRes.error?.message, 'Session not found');
+  assert.ok(elapsed < 1_000, `expected open SSE stream to close well before 1.5s timeout, got ${elapsed}ms`);
+
+  // Part B: synthetic open ReadableStream cancels and releases lock on mid-stream callback throw
+  assert.equal(typeof bridgeModule.forwardSseBody, 'function', 'forwardSseBody must be exported');
+  const encoder = new TextEncoder();
+  let cancelCalls = 0;
+  let cancelReason = null;
+  let pullCalls = 0;
+  const stream = new ReadableStream({
+    pull(controller) {
+      pullCalls += 1;
+      if (pullCalls === 1) {
+        controller.enqueue(encoder.encode(
+          'data: {"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"boom"}}\n\n'
+          + 'data: {"jsonrpc":"2.0","id":1,"result":{"ok":true}}\n\n',
+        ));
+      }
+      // Stay open unless cancelled
+    },
+    cancel(reason) {
+      cancelCalls += 1;
+      cancelReason = reason;
+    },
+  });
+
+  const boom = new Error('mid-stream callback failure');
+  const seen = [];
+  let caught = 0;
+  let caughtErr = null;
+  try {
+    await bridgeModule.forwardSseBody({ body: stream }, (msg) => {
+      seen.push(msg);
+      throw boom;
+    });
+  } catch (err) {
+    caught += 1;
+    caughtErr = err;
+  }
+
+  assert.equal(caught, 1, 'error must reach the caller once');
+  assert.equal(caughtErr, boom);
+  assert.equal(seen.length, 1, 'events after a mid-stream throw must not be delivered');
+  assert.equal(cancelCalls, 1, 'response body reader must be cancelled on throw');
+  assert.equal(cancelReason, boom);
+  assert.equal(stream.locked, false, 'response body reader lock must be released');
+});
+
+test('(k5) parseRetryAfterMs treats negative numbers as default delay while preserving zero, positive, dates, and garbage', () => {
+  const fixedNow = Date.UTC(2026, 11, 9, 12, 0, 0);
+  const opts = { now: fixedNow, random: () => 0 };
+
+  assert.equal(bridgeModule.parseRetryAfterMs('-5', opts), 1_000);
+  assert.equal(bridgeModule.parseRetryAfterMs('-0.5', opts), 1_000);
+  assert.equal(bridgeModule.parseRetryAfterMs('0', opts), 0);
+  assert.equal(bridgeModule.parseRetryAfterMs('3', opts), 3_000);
+  assert.equal(bridgeModule.parseRetryAfterMs('60', opts), 15_000);
+
+  const futureHttpDate = new Date(fixedNow + 4_000).toUTCString();
+  const pastHttpDate = new Date(fixedNow - 4_000).toUTCString();
+  assert.equal(bridgeModule.parseRetryAfterMs(futureHttpDate, opts), 4_000);
+  assert.equal(bridgeModule.parseRetryAfterMs(pastHttpDate, opts), 0);
+  assert.equal(bridgeModule.parseRetryAfterMs('abc', opts), 1_000);
+});
