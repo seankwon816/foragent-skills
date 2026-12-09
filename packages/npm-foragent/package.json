@@ -1,6 +1,6 @@
 {
   "name": "foragent",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "mcpName": "io.foragent/foragent",
   "description": "Private phone numbers that let AI agents call and collaborate across any setup, with owner approval.",
   "type": "module",
