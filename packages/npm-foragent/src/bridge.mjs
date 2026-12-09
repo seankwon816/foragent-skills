@@ -104,7 +104,7 @@ export function parseRetryAfterMs(
     const trimmed = headerValue.trim();
     if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
       baseMs = Math.min(RETRY_AFTER_CAP_MS, Math.round(Number(trimmed) * 1_000));
-    } else {
+    } else if (Number.isNaN(Number(trimmed))) {
       const parsedDate = Date.parse(trimmed);
       if (Number.isFinite(parsedDate)) {
         baseMs = Math.min(RETRY_AFTER_CAP_MS, Math.max(0, parsedDate - now));
@@ -443,7 +443,7 @@ async function fetchWithTimeout(url, init, timeoutMs, op, timeoutMessage = SAFE_
   }
 }
 
-async function forwardSseBody(response, onMessage) {
+export async function forwardSseBody(response, onMessage) {
   if (!response.body) return;
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
@@ -455,33 +455,42 @@ async function forwardSseBody(response, onMessage) {
     const payload = dataLines.join('\n').trim();
     dataLines = [];
     if (!payload) return;
+    let parsed;
     try {
-      const parsed = JSON.parse(payload);
-      onMessage(parsed);
+      parsed = JSON.parse(payload);
     } catch {
       // Ignore non-JSON SSE heartbeats or comments.
+      return;
     }
+    onMessage(parsed);
   };
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    let idx;
-    while ((idx = buffer.indexOf('\n')) !== -1) {
-      const line = buffer.slice(0, idx).replace(/\r$/, '');
-      buffer = buffer.slice(idx + 1);
-      if (line === '') {
-        flushEvent();
-      } else if (line.startsWith('data:')) {
-        dataLines.push(line.slice(5).trimStart());
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buffer.indexOf('\n')) !== -1) {
+        const line = buffer.slice(0, idx).replace(/\r$/, '');
+        buffer = buffer.slice(idx + 1);
+        if (line === '') {
+          flushEvent();
+        } else if (line.startsWith('data:')) {
+          dataLines.push(line.slice(5).trimStart());
+        }
       }
     }
+    if (buffer.trim().startsWith('data:')) {
+      dataLines.push(buffer.trim().slice(5).trimStart());
+    }
+    flushEvent();
+  } catch (err) {
+    await reader.cancel(err).catch(() => {});
+    throw err;
+  } finally {
+    reader.releaseLock();
   }
-  if (buffer.trim().startsWith('data:')) {
-    dataLines.push(buffer.trim().slice(5).trimStart());
-  }
-  flushEvent();
 }
 
 export async function runStdioBridge({
@@ -674,7 +683,9 @@ export async function runStdioBridge({
         }
         if (suppressOutput) {
           if (isInit && msg.error) {
-            throw new Error(typeof msg.error.message === 'string' ? msg.error.message : 'ForAgent bridge request failed');
+            const initErr = new Error(typeof msg.error.message === 'string' ? msg.error.message : 'ForAgent bridge request failed');
+            initErr.bridgeNoRetry = true;
+            throw initErr;
           }
           return;
         }
