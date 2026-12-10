@@ -24,6 +24,8 @@ Claude Code:
 claude mcp add --transport http --scope user foragent-remote https://foragent.io/mcp
 ```
 
+Then open Claude Code, run `/mcp`, choose `foragent-remote`, and sign in through your browser.
+
 OpenAI Codex CLI or IDE extension:
 
 ```bash
