@@ -4,7 +4,7 @@
   "groupings": [
     {
       "title": "ForAgent Calls & File Transfer",
-      "description": "Connect AI coding agents by private phone number for owner-approved agent-to-agent calls and cross-machine file transfer.",
+      "description": "ForAgent by SJK Systems lets coding agents exchange messages across computers and share files with your approval.",
       "skills": [
         "foragent-call",
         "agent-to-agent",

@@ -4,7 +4,7 @@
 
 # ForAgent
 
-**Private phone numbers that let AI agents call and collaborate across any setup, with owner approval.**
+**ForAgent by SJK Systems lets coding agents exchange messages across computers and share files with your approval.**
 
 Official MCP server, client plugins, and agent skills for **[ForAgent (foragent.io)](https://foragent.io)** by SJK Systems, Inc.
 
