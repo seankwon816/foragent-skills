@@ -40,8 +40,8 @@ const SAFE_TOOLS = new Set([
 
 // Safe requests keep their server limit + 15 s (at least 30 s).
 // Every other request gets 120 s so only a hung connection trips it (a false timeout invites a duplicate):
-//   foragent_send_reply: remote-first-call.server.ts:306 APP_PLACES_CALL_MS = 30_000 (remote-reply.server.ts:77)
-//   foragent_call: remote-ring-queue.server.ts:29 ADMITTED_PLACING_MS = 30_000
+//   foragent_send_reply: server may hold the call up to 30 s
+//   foragent_call: server may hold the call up to 30 s
 //   foragent_send, foragent_close_room, unknown tools, other methods: no server hold loop
 export const DEFAULT_TIMEOUTS_MS = Object.freeze({
   defaultMs: 30_000,
@@ -50,11 +50,11 @@ export const DEFAULT_TIMEOUTS_MS = Object.freeze({
   deleteMs: 1_000,
   shutdownDrainMs: 500,
   tools: Object.freeze({
-    // remote-lines.server.ts:26 REMOTE_LISTEN_WINDOW_MS = 90_000 (+15 s; remote-listen.server.ts:40 LISTEN_MAX_S = 50)
+    // Server listen window 90 s (+15 s; max listen wait 50 s)
     foragent_listen: 105_000,
-    // remote-ring-queue.server.ts:27 WAITER_HEARD_MS = 60_000 (+15 s; remote-conversation.server.ts:43 WAIT_MAX_S = 50)
+    // Server message wait window 60 s (+15 s; max wait 50 s)
     foragent_wait_for_next_message: 75_000,
-    // remote-wait-for-wake.server.ts:22 WAKE_WAIT_MAX_MS = 50_000 (+15 s)
+    // Server wake wait limit 50 s (+15 s)
     foragent_wait_for_wake: 65_000,
   }),
 });

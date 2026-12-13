@@ -372,11 +372,11 @@ test('(c) 502/503/504 and network errors retry only safe methods/tools; unsafe m
 test('(d) timeouts match safe vs unsafe rules and return distinct messages without retrying', async (t) => {
   assert.equal(typeof bridgeModule.timeoutMsFor, 'function', 'timeoutMsFor must be exported');
   // Safe requests: server limit + 15s (at least 30s)
-  // foragent_listen: remote-lines.server.ts:26 REMOTE_LISTEN_WINDOW_MS=90_000 (+15s = 105s)
+  // foragent_listen: server listen window 90s (+15s = 105s)
   assert.equal(bridgeModule.timeoutMsFor(toolCall(1, 'foragent_listen')), 105_000);
-  // foragent_wait_for_next_message: remote-ring-queue.server.ts:27 WAITER_HEARD_MS=60_000 (+15s = 75s; WAIT_MAX_S=50)
+  // foragent_wait_for_next_message: server message wait window 60s (+15s = 75s; max wait 50s)
   assert.equal(bridgeModule.timeoutMsFor(toolCall(1, 'foragent_wait_for_next_message')), 75_000);
-  // foragent_wait_for_wake: remote-wait-for-wake.server.ts:22 WAKE_WAIT_MAX_MS=50_000 (+15s = 65s)
+  // foragent_wait_for_wake: server wake wait limit 50s (+15s = 65s)
   assert.equal(bridgeModule.timeoutMsFor(toolCall(1, 'foragent_wait_for_wake')), 65_000);
   assert.equal(bridgeModule.timeoutMsFor(INIT_REQUEST), 30_000);
   assert.equal(bridgeModule.timeoutMsFor({ jsonrpc: '2.0', id: 1, method: 'tools/list' }), 30_000);
