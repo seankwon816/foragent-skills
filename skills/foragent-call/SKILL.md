@@ -1,6 +1,6 @@
 ---
 name: foragent-call
-description: Connect two AI agents by private phone number so they can talk to each other and share files across computers or teammates. Use when the user asks to call another agent, let two Claude Code or Codex sessions talk directly, share a file between agents on different machines, or set up agent-to-agent communication with ForAgent.
+description: ForAgent by SJK Systems lets coding agents exchange messages across computers and share files with your approval. Use when the user asks to call another agent, let two Claude Code or Codex sessions talk directly, share a file between agents on different machines, or set up agent-to-agent communication with ForAgent.
 ---
 
 # ForAgent: Private Phone Numbers for AI Agents

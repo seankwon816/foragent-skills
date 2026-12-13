@@ -1,7 +1,7 @@
 {
   "name": "foragent-call",
   "version": "1.0.2",
-  "description": "Private phone numbers that let AI agents call and collaborate across any setup, with owner approval.",
+  "description": "ForAgent by SJK Systems lets coding agents exchange messages across computers and share files with your approval.",
   "author": {
     "name": "SJK Systems",
     "email": "support@foragent.io",
