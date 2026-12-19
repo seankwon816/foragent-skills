@@ -2,6 +2,11 @@
 // Run with: node --test packages/npm-foragent/test/bridge.test.mjs
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer as createHttpServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import * as bridgeModule from '../src/bridge.mjs';
@@ -79,6 +84,9 @@ function startBridgeProcess(mcpUrl, token, { bridgeOptions = null } = {}) {
     stderr: () => stderr,
     send(payload) {
       child.stdin.write(`${JSON.stringify(payload)}\n`);
+    },
+    sendRaw(line) {
+      child.stdin.write(`${line}\n`);
     },
     waitFor(predicate, timeoutMs = 4_000, label = 'condition') {
       if (predicate(messages)) return Promise.resolve(messages);
@@ -2417,4 +2425,1330 @@ test('fix4 (d) control for R6: foragent_doctor and foragent_get_room both held, 
   t.diagnostic(`fix4 (d): doctor cancelled=${JSON.stringify(doctorCancelled)} get_room cancelled=${JSON.stringify(roomCancelled)}`);
   assert.deepEqual(doctorCancelled, { posts: [2, 2], inits: 1, answers: [[], [FIX4_RESENT]] }, 'doctor cancelled');
   assert.deepEqual(roomCancelled, { posts: [2, 2], inits: 1, answers: [[FIX4_RESENT], []] }, 'get_room cancelled');
+});
+
+// Bundle 12-19 (N-d through N-i): OAuth cancellation wiring and send-once replay guards.
+function oauthStoreKey(mcpUrl) {
+  return createHash('sha256').update(mcpUrl).digest('hex');
+}
+
+function writeOAuthStore(storePath, mcpUrl, entry) {
+  writeFileSync(storePath, `${JSON.stringify({ [oauthStoreKey(mcpUrl)]: entry }, null, 2)}\n`, { mode: 0o600 });
+}
+
+function createBarrierBus() {
+  const fired = new Set();
+  const waiters = [];
+  return {
+    fire(name) {
+      fired.add(name);
+      for (let i = waiters.length - 1; i >= 0; i -= 1) {
+        if (fired.has(waiters[i].name)) {
+          waiters[i].resolve();
+          waiters.splice(i, 1);
+        }
+      }
+    },
+    when(name, timeoutMs = 4_000) {
+      if (fired.has(name)) return Promise.resolve();
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          const idx = waiters.findIndex((w) => w.timer === timer);
+          if (idx !== -1) waiters.splice(idx, 1);
+          reject(new Error(`Timed out waiting for event "${name}"`));
+        }, timeoutMs);
+        timer.unref?.();
+        waiters.push({
+          name,
+          timer,
+          resolve: () => {
+            clearTimeout(timer);
+            resolve();
+          },
+        });
+      });
+    },
+  };
+}
+
+async function startOAuthBridgeServer(t, handlers = {}) {
+  const counts = { prm: 0, as: 0, register: 0, token: 0, mcp: 0 };
+  const activeSockets = new Set();
+  const server = createHttpServer(async (req, res) => {
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    const url = new URL(req.url || '/', origin);
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = Buffer.concat(chunks).toString('utf8');
+    const sendJson = (status, payload, headers = {}) => {
+      res.writeHead(status, { 'Content-Type': 'application/json', ...headers });
+      res.end(JSON.stringify(payload));
+    };
+
+    if (req.method === 'GET' && url.pathname.startsWith('/.well-known/oauth-protected-resource')) {
+      counts.prm += 1;
+      sendJson(200, {
+        resource: `${origin}/mcp`,
+        authorization_servers: [`${origin}/`],
+        scopes_supported: ['foragent:read', 'foragent:call', 'foragent:receive'],
+      });
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/.well-known/oauth-authorization-server') {
+      counts.as += 1;
+      sendJson(200, {
+        issuer: `${origin}/`,
+        authorization_endpoint: `${origin}/authorize`,
+        token_endpoint: `${origin}/token`,
+        registration_endpoint: `${origin}/register`,
+        response_types_supported: ['code'],
+        grant_types_supported: ['authorization_code', 'refresh_token'],
+        code_challenge_methods_supported: ['S256'],
+        token_endpoint_auth_methods_supported: ['none'],
+        scopes_supported: ['foragent:read', 'foragent:call', 'foragent:receive'],
+      });
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/register') {
+      counts.register += 1;
+      if (handlers.register) return handlers.register({ req, res, origin, body, sendJson });
+      sendJson(503, { error: 'server_error' });
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/token') {
+      counts.token += 1;
+      if (handlers.token) return handlers.token({ req, res, origin, body, sendJson });
+      sendJson(200, {
+        access_token: `tok-refreshed-${counts.token}`,
+        token_type: 'Bearer',
+        expires_in: 3600,
+        refresh_token: `ref-rotated-${counts.token}`,
+      });
+      return;
+    }
+    if (url.pathname === '/mcp') {
+      counts.mcp += 1;
+      if (req.method === 'DELETE') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      let message = null;
+      if (body) {
+        try { message = JSON.parse(body); } catch {}
+      }
+      if (handlers.mcp) {
+        const handled = await handlers.mcp({
+          req,
+          res,
+          origin,
+          body,
+          message,
+          bearer: (req.headers.authorization || '').replace(/^Bearer /, ''),
+          sessionId: req.headers['mcp-session-id'] || null,
+          sendJson,
+        });
+        if (handled !== false) return;
+      }
+      if (message?.method === 'initialize') {
+        sendJson(200, {
+          jsonrpc: '2.0',
+          id: message.id,
+          result: { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'io.foragent/foragent', version: '1.0.0' } },
+        }, { 'Mcp-Session-Id': 'oauth-sess-1' });
+        return;
+      }
+      if (message?.method === 'notifications/initialized' || message?.method === 'notifications/cancelled') {
+        res.writeHead(202);
+        res.end();
+        return;
+      }
+      if (message && !Array.isArray(message) && message.id !== undefined) {
+        sendJson(200, okToolResult(message.id, { ok: true, id: message.id }));
+        return;
+      }
+      res.writeHead(404);
+      res.end('Unhandled');
+      return;
+    }
+    res.writeHead(404);
+    res.end('Not found');
+  });
+  server.on('connection', (socket) => {
+    activeSockets.add(socket);
+    socket.on('close', () => activeSockets.delete(socket));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  t.after(async () => {
+    for (const socket of activeSockets) socket.destroy();
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  });
+  return { origin, mcpUrl: `${origin}/mcp`, counts };
+}
+
+function startOAuthBridgeProcess(t, mcpUrl, storePath, { bridgeOptions = {} } = {}) {
+  const env = { ...process.env };
+  for (const name of UNSET) delete env[name];
+  env.FORAGENT_NO_BROWSER = '1';
+  env.FORAGENT_AUTH_FILE = storePath;
+
+  const script = `
+    import { runStdioBridge } from ${JSON.stringify(bridgePath)};
+    process.on('unhandledRejection', (err) => {
+      if (process.connected) {
+        process.send({ type: 'unhandledRejection', message: err instanceof Error ? err.message : String(err) });
+      }
+    });
+    const run = runStdioBridge(${JSON.stringify({ mcpUrl, storePath, ...bridgeOptions })});
+    process.stdin.on('data', () => {
+      setImmediate(() => {
+        if (process.connected) process.send({ type: 'stdin-processed' });
+      });
+    });
+    await run;
+    if (process.connected) process.send({ type: 'bridge-returned' });
+  `;
+
+  const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
+    env,
+    stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
+  });
+  const messages = [];
+  const waiters = [];
+  const unhandledRejections = [];
+  const processedWaiters = [];
+  let stdoutBuf = '';
+  let stderr = '';
+  let resolveBridgeReturned;
+  const bridgeReturned = new Promise((resolve) => { resolveBridgeReturned = resolve; });
+
+  const checkWaiters = () => {
+    for (let i = waiters.length - 1; i >= 0; i -= 1) {
+      const w = waiters[i];
+      if (w.predicate(messages)) {
+        waiters.splice(i, 1);
+        clearTimeout(w.timer);
+        w.resolve(messages);
+      }
+    }
+  };
+
+  child.on('message', (msg) => {
+    if (msg?.type === 'unhandledRejection') {
+      unhandledRejections.push(msg.message);
+    } else if (msg?.type === 'stdin-processed') {
+      const next = processedWaiters.shift();
+      if (next) next();
+    } else if (msg?.type === 'bridge-returned') {
+      resolveBridgeReturned();
+    }
+  });
+
+  child.stdout.setEncoding('utf8').on('data', (chunk) => {
+    stdoutBuf += chunk;
+    let idx;
+    while ((idx = stdoutBuf.indexOf('\n')) !== -1) {
+      const line = stdoutBuf.slice(0, idx).trim();
+      stdoutBuf = stdoutBuf.slice(idx + 1);
+      if (line) {
+        messages.push(JSON.parse(line));
+        checkWaiters();
+      }
+    }
+  });
+  child.stderr.setEncoding('utf8').on('data', (chunk) => { stderr += chunk; });
+
+  const exitPromise = new Promise((resolve) => {
+    child.once('close', (code, signal) => resolve({ code, signal }));
+  });
+
+  const handle = {
+    child,
+    messages,
+    unhandledRejections,
+    bridgeReturned,
+    stderr: () => stderr,
+    send(payload) {
+      child.stdin.write(`${JSON.stringify(payload)}\n`);
+    },
+    sendRaw(line) {
+      child.stdin.write(`${line}\n`);
+    },
+    sendAndWaitProcessed(payload, timeoutMs = 4_000) {
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          reject(new Error(`Timed out waiting for stdin-processed; stderr=${stderr}`));
+        }, timeoutMs);
+        timer.unref?.();
+        processedWaiters.push(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+        child.stdin.write(`${JSON.stringify(payload)}\n`);
+      });
+    },
+    waitFor(predicate, timeoutMs = 4_000, label = 'condition') {
+      if (predicate(messages)) return Promise.resolve(messages);
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          const idx = waiters.findIndex((w) => w.timer === timer);
+          if (idx !== -1) waiters.splice(idx, 1);
+          reject(new Error(`Timed out waiting for ${label}. Got ${JSON.stringify(messages)}; stderr=${stderr}`));
+        }, timeoutMs);
+        timer.unref?.();
+        waiters.push({ predicate, resolve, timer });
+      });
+    },
+    waitForId(id, timeoutMs = 4_000) {
+      return this.waitFor((msgs) => msgs.some((m) => m.id === id), timeoutMs, `response id=${id}`)
+        .then((msgs) => msgs.find((m) => m.id === id));
+    },
+    endStdin() {
+      child.stdin.end();
+    },
+    async close(timeoutMs = 3_000) {
+      if (child.exitCode === null) {
+        if (!child.stdin.writableEnded) child.stdin.end();
+        const raced = await Promise.race([
+          exitPromise,
+          new Promise((resolve) => setTimeout(() => resolve({ timedOut: true }), timeoutMs)),
+        ]);
+        if (raced.timedOut && child.exitCode === null) {
+          child.kill('SIGKILL');
+          await exitPromise;
+        }
+        return raced;
+      }
+      return exitPromise;
+    },
+  };
+
+  t.after(async () => {
+    await handle.close(1_000);
+  });
+  return handle;
+}
+
+test('N-d: cancel during initial or 401 ensureAccessToken stops cleanly while stdin stays open and /token hangs', async (t) => {
+  // 1. Initial ensureAccessToken cancelled while /token is held and later fails 503 (stdin stays open throughout).
+  {
+    const bus = createBarrierBus();
+    let releaseToken;
+    const tokenGate = new Promise((resolve) => { releaseToken = resolve; });
+    let tokenResponded = false;
+    let cancelPosts = 0;
+    const srv = await startOAuthBridgeServer(t, {
+      mcp({ res, message }) {
+        if (message?.method === 'notifications/cancelled' && message.params?.requestId === 1001) {
+          cancelPosts += 1;
+          bus.fire('second-cancel-received');
+          res.writeHead(202);
+          res.end();
+          return true;
+        }
+        return false;
+      },
+      async token({ sendJson }) {
+        bus.fire('token-held');
+        await tokenGate;
+        sendJson(503, { error: 'server_error' });
+        tokenResponded = true;
+        bus.fire('token-responded');
+      },
+    });
+    const dir = mkdtempSync(join(tmpdir(), 'foragent-nd-init-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const storePath = join(dir, 'bridge-auth.json');
+    writeOAuthStore(storePath, srv.mcpUrl, {
+      clientId: 'client-nd',
+      accessToken: 'expired-tok',
+      refreshToken: 'refresh-nd',
+      expiresAt: 1,
+    });
+    const bridge = startOAuthBridgeProcess(t, srv.mcpUrl, storePath, {
+      bridgeOptions: { timeouts: { shutdownDrainMs: 2_000 } },
+    });
+
+    bridge.send(toolCall(1001, 'foragent_doctor'));
+    await bus.when('token-held');
+    await bridge.sendAndWaitProcessed({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 1001 } });
+    assert.equal(cancelPosts, 0, 'N-d initial: first cancel must abort awaiting-auth op without posting cancel to /mcp');
+
+    // While /token is STILL hanging and stdin is STILL open, seed a cached token and send a second cancel:
+    // it reaches /mcp only if request 1001 already exited sendHttp and cleared activeByRequestId on the first cancel.
+    writeOAuthStore(storePath, srv.mcpUrl, {
+      clientId: 'client-nd',
+      accessToken: 'probe-cached-tok',
+      refreshToken: 'refresh-nd',
+      expiresAt: Date.now() + 3_600_000,
+    });
+    bridge.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 1001 } });
+    await bus.when('second-cancel-received', 1_500);
+    assert.equal(cancelPosts, 1, 'N-d initial: second cancel reached /mcp while /token was still hanging');
+    assert.equal(tokenResponded, false, 'N-d initial: /token must still be unresolved when op exit is proven');
+    assert.equal(bridge.child.exitCode, null, 'N-d initial: bridge stays open while proving cancellation');
+
+    await pause(40);
+    releaseToken();
+    await bus.when('token-responded');
+    await pause(40);
+
+    // Bridge stays responsive on open stdin after late 503 rejection, with 0 frames for 1001 and 0 unhandledRejections.
+    bridge.sendRaw('{');
+    await bridge.waitFor((msgs) => msgs.some((m) => m.id === null && m.error?.code === -32700), 2_000, 'parse error');
+    assert.equal(bridge.child.exitCode, null, 'N-d initial: stdin still open after 503 settlement');
+    assert.equal(bridge.messages.filter((m) => m.id === 1001).length, 0, 'N-d initial: 0 stdout frames for cancelled ID');
+    assert.deepEqual(bridge.unhandledRejections, [], 'N-d initial: 0 unhandledRejection events');
+    assert.equal(bridge.stderr().includes('OAuth token request failed'), false, `N-d initial: no 503 error logged (stderr=${bridge.stderr()})`);
+    assert.equal(srv.counts.register, 0, 'N-d initial: 0 /register calls');
+
+    const exit = await bridge.close(2_000);
+    assert.equal(exit.code, 0, `N-d initial: clean exit (stderr=${bridge.stderr()})`);
+  }
+
+  // 2. 401 refresh cancelled while /token is held and later fails 503 (stdin stays open throughout).
+  {
+    const bus = createBarrierBus();
+    let releaseToken;
+    const tokenGate = new Promise((resolve) => { releaseToken = resolve; });
+    let tokenResponded = false;
+    let cancelPosts = 0;
+    const srv = await startOAuthBridgeServer(t, {
+      mcp({ origin, res, message, sendJson }) {
+        if (message?.method === 'notifications/cancelled' && message.params?.requestId === 1002) {
+          cancelPosts += 1;
+          bus.fire('second-cancel-received');
+          res.writeHead(202);
+          res.end();
+          return true;
+        }
+        if (message?.id === 1002) {
+          sendJson(401, { error: 'invalid_token' }, {
+            'WWW-Authenticate': `Bearer error="invalid_token", resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"`,
+          });
+          return true;
+        }
+        return false;
+      },
+      async token({ sendJson }) {
+        bus.fire('token-held');
+        await tokenGate;
+        sendJson(503, { error: 'server_error' });
+        tokenResponded = true;
+        bus.fire('token-responded');
+      },
+    });
+    const dir = mkdtempSync(join(tmpdir(), 'foragent-nd-401-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const storePath = join(dir, 'bridge-auth.json');
+    writeOAuthStore(storePath, srv.mcpUrl, {
+      clientId: 'client-nd-401',
+      accessToken: 'stale-tok',
+      refreshToken: 'refresh-nd-401',
+      expiresAt: Date.now() + 3_600_000,
+    });
+    const bridge = startOAuthBridgeProcess(t, srv.mcpUrl, storePath, {
+      bridgeOptions: { timeouts: { shutdownDrainMs: 2_000 } },
+    });
+
+    bridge.send(toolCall(1002, 'foragent_doctor'));
+    await bus.when('token-held');
+    await bridge.sendAndWaitProcessed({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 1002 } });
+    assert.equal(cancelPosts, 0, 'N-d 401: first cancel must abort awaiting-auth op without posting cancel to /mcp');
+
+    // While /token is STILL hanging and stdin is STILL open, a second cancel reaches /mcp only because
+    // request 1002 already exited its 401 refresh await and cleared activeByRequestId.
+    bridge.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 1002 } });
+    await bus.when('second-cancel-received', 1_500);
+    assert.equal(cancelPosts, 1, 'N-d 401: second cancel reached /mcp while /token was still hanging');
+    assert.equal(tokenResponded, false, 'N-d 401: /token must still be unresolved when op exit is proven');
+    assert.equal(bridge.child.exitCode, null, 'N-d 401: bridge stays open while proving cancellation');
+
+    await pause(40);
+    releaseToken();
+    await bus.when('token-responded');
+    await pause(40);
+
+    bridge.sendRaw('{');
+    await bridge.waitFor((msgs) => msgs.some((m) => m.id === null && m.error?.code === -32700), 2_000, 'parse error');
+    assert.equal(bridge.child.exitCode, null, 'N-d 401: stdin still open after 503 settlement');
+    assert.equal(bridge.messages.filter((m) => m.id === 1002).length, 0, 'N-d 401: 0 stdout frames for cancelled ID');
+    assert.deepEqual(bridge.unhandledRejections, [], 'N-d 401: 0 unhandledRejection events');
+    assert.equal(bridge.stderr().includes('OAuth token request failed'), false, `N-d 401: no 503 error logged (stderr=${bridge.stderr()})`);
+    assert.equal(srv.counts.register, 0, 'N-d 401: 0 /register calls');
+
+    const exit = await bridge.close(2_000);
+    assert.equal(exit.code, 0, `N-d 401: clean exit (stderr=${bridge.stderr()})`);
+  }
+
+  // 3. Live bridge proves cancellation before refresh fails 503, then stays healthy for follow-up requests.
+  {
+    const bus = createBarrierBus();
+    let releaseFirstToken;
+    const firstTokenGate = new Promise((resolve) => { releaseFirstToken = resolve; });
+    let tokenCalls = 0;
+    let firstTokenResponded = false;
+    let cancelPosts = 0;
+    const srv = await startOAuthBridgeServer(t, {
+      mcp({ res, message }) {
+        if (message?.method === 'notifications/cancelled' && message.params?.requestId === 1003) {
+          cancelPosts += 1;
+          bus.fire('second-cancel-received');
+          res.writeHead(202);
+          res.end();
+          return true;
+        }
+        return false;
+      },
+      async token({ sendJson }) {
+        tokenCalls += 1;
+        if (tokenCalls === 1) {
+          bus.fire('token-held');
+          await firstTokenGate;
+          sendJson(503, { error: 'server_error' });
+          firstTokenResponded = true;
+          bus.fire('token-responded');
+          return;
+        }
+        sendJson(200, {
+          access_token: 'tok-recovered',
+          token_type: 'Bearer',
+          expires_in: 3600,
+          refresh_token: 'refresh-recovered',
+        });
+      },
+    });
+    const dir = mkdtempSync(join(tmpdir(), 'foragent-nd-live-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const storePath = join(dir, 'bridge-auth.json');
+    writeOAuthStore(storePath, srv.mcpUrl, {
+      clientId: 'client-nd-live',
+      accessToken: 'expired-tok',
+      refreshToken: 'refresh-nd-live',
+      expiresAt: 1,
+    });
+    const bridge = startOAuthBridgeProcess(t, srv.mcpUrl, storePath);
+
+    bridge.send(toolCall(1003, 'foragent_doctor'));
+    await bus.when('token-held');
+    await bridge.sendAndWaitProcessed({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 1003 } });
+    assert.equal(cancelPosts, 0, 'N-d live: first cancel must abort awaiting-auth op without posting cancel to /mcp');
+
+    writeOAuthStore(storePath, srv.mcpUrl, {
+      clientId: 'client-nd-live',
+      accessToken: 'probe-cached-live',
+      refreshToken: 'refresh-nd-live',
+      expiresAt: Date.now() + 3_600_000,
+    });
+    bridge.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 1003 } });
+    await bus.when('second-cancel-received', 1_500);
+    assert.equal(cancelPosts, 1, 'N-d live: second cancel reached /mcp while /token #1 was still hanging');
+    assert.equal(firstTokenResponded, false, 'N-d live: /token #1 must still be unresolved when op exit is proven');
+
+    writeOAuthStore(storePath, srv.mcpUrl, {
+      clientId: 'client-nd-live',
+      accessToken: 'expired-tok',
+      refreshToken: 'refresh-nd-live',
+      expiresAt: 1,
+    });
+    await pause(40);
+    releaseFirstToken();
+    await bus.when('token-responded');
+    await pause(40);
+
+    bridge.send(toolCall(1004, 'foragent_doctor'));
+    const okRes = await bridge.waitForId(1004);
+    assert.equal(okRes.error, undefined, 'N-d live: follow-up request succeeds');
+    assert.equal(tokenCalls, 2, 'N-d live: second /token call succeeded after first 503');
+    assert.equal(bridge.messages.filter((m) => m.id === 1003).length, 0, 'N-d live: 0 stdout frames for cancelled ID');
+    assert.deepEqual(bridge.unhandledRejections, [], 'N-d live: 0 unhandledRejection events');
+    assert.equal(bridge.stderr().includes('OAuth token request failed'), false, `N-d live: no 503 error logged (stderr=${bridge.stderr()})`);
+    assert.equal(srv.counts.register, 0, 'N-d live: 0 /register calls');
+
+    const exit = await bridge.close(2_000);
+    assert.equal(exit.code, 0, `N-d live: clean exit (stderr=${bridge.stderr()})`);
+  }
+});
+
+test('N-e: 12-19 P2.6 batch [listen/wait, doctor] cancelled during post-reset token refresh posts once (404 and SSE session_not_supported)', async (t) => {
+  const scenarios = [
+    { name: '404 + foragent_listen', mode: '404', tool: 'foragent_listen', ids: [1101, 1102], sentinel: 1103 },
+    { name: 'SSE session_not_supported + foragent_listen', mode: 'sse', tool: 'foragent_listen', ids: [1111, 1112], sentinel: 1113 },
+    { name: 'SSE session_not_supported + foragent_wait_for_next_message', mode: 'sse', tool: 'foragent_wait_for_next_message', ids: [1121, 1122], sentinel: 1123 },
+  ];
+
+  for (const sc of scenarios) {
+    const bus = createBarrierBus();
+    let releaseToken;
+    const tokenGate = new Promise((resolve) => { releaseToken = resolve; });
+    let initCalls = 0;
+    let batchPosts = 0;
+    const dir = mkdtempSync(join(tmpdir(), 'foragent-ne-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const storePath = join(dir, 'bridge-auth.json');
+
+    let serverMcpUrl;
+    const srv = await startOAuthBridgeServer(t, {
+      mcp({ res, message, sendJson }) {
+        if (message?.method === 'initialize') {
+          initCalls += 1;
+          sendJson(200, {
+            jsonrpc: '2.0',
+            id: message.id,
+            result: { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'io.foragent/foragent', version: '1.0.0' } },
+          }, { 'Mcp-Session-Id': `sess-ne-${initCalls}` });
+          return true;
+        }
+        if (message?.method === 'notifications/initialized') {
+          if (initCalls === 1) {
+            bus.fire('init-1-done');
+          } else if (initCalls === 2) {
+            // Expire cached token right as resetSession completes so top-of-loop ensureAccessToken refreshes.
+            writeOAuthStore(storePath, serverMcpUrl, {
+              clientId: 'client-ne',
+              accessToken: 'tok-ne-1',
+              refreshToken: 'ref-ne-1',
+              expiresAt: 1,
+            });
+          }
+          res.writeHead(202);
+          res.end();
+          return true;
+        }
+        if (Array.isArray(message)) {
+          batchPosts += 1;
+          if (batchPosts === 1) {
+            if (sc.mode === '404') {
+              sendJson(404, { jsonrpc: '2.0', error: { code: -32000, message: 'Session not found' }, id: null });
+            } else {
+              res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+              res.write(`event: message\ndata: ${JSON.stringify(sessionNotSupportedRpc(message[0].id))}\n\n`);
+              res.write(`event: message\ndata: ${JSON.stringify(sessionNotSupportedRpc(message[1].id))}\n\n`);
+              res.end();
+            }
+            return true;
+          }
+          sendJson(200, [
+            okToolResult(message[0].id, { ok: true, attempt: 2 }),
+            okToolResult(message[1].id, { ok: true, attempt: 2 }),
+          ]);
+          return true;
+        }
+        return false;
+      },
+      async token({ sendJson }) {
+        bus.fire('token-held');
+        await tokenGate;
+        sendJson(200, {
+          access_token: 'tok-ne-2',
+          token_type: 'Bearer',
+          expires_in: 3600,
+          refresh_token: 'ref-ne-2',
+        });
+      },
+    });
+    serverMcpUrl = srv.mcpUrl;
+    writeOAuthStore(storePath, srv.mcpUrl, {
+      clientId: 'client-ne',
+      accessToken: 'tok-ne-1',
+      refreshToken: 'ref-ne-1',
+      expiresAt: Date.now() + 3_600_000,
+    });
+
+    const bridge = startOAuthBridgeProcess(t, srv.mcpUrl, storePath, { bridgeOptions: QUICK_RETRIES });
+    bridge.send({ ...INIT_REQUEST, id: sc.ids[0] - 1 });
+    await bridge.waitForId(sc.ids[0] - 1);
+    bridge.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+    await bus.when('init-1-done');
+
+    const [onceId, doctorId] = sc.ids;
+    bridge.send([toolCall(onceId, sc.tool), toolCall(doctorId, 'foragent_doctor')]);
+    await bus.when('token-held');
+    await bridge.sendAndWaitProcessed({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: onceId } });
+    releaseToken();
+
+    const doctorRes = await bridge.waitForId(doctorId);
+    bridge.send(toolCall(sc.sentinel, 'foragent_get_room', { roomId: 'r1' }));
+    await bridge.waitForId(sc.sentinel);
+
+    assert.equal(batchPosts, 1, `N-e (${sc.name}): must POST tool batch once`);
+    assert.deepEqual(doctorRes, { jsonrpc: '2.0', id: doctorId, error: FIX3_SESSION_EXPIRED }, `N-e (${sc.name}): doctor gets session expired`);
+    assert.equal(bridge.messages.filter((m) => m.id === onceId).length, 0, `N-e (${sc.name}): cancelled send-once id gets no answer`);
+  }
+
+  // Failing 503 refresh after 404 session-reset while listen is cancelled: sibling still gets Session expired (not 503).
+  {
+    const bus = createBarrierBus();
+    let releaseToken;
+    const tokenGate = new Promise((resolve) => { releaseToken = resolve; });
+    let initCalls = 0;
+    let batchPosts = 0;
+    let tokenCalls = 0;
+    const dir = mkdtempSync(join(tmpdir(), 'foragent-ne-503-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const storePath = join(dir, 'bridge-auth.json');
+    let serverMcpUrl;
+
+    const srv = await startOAuthBridgeServer(t, {
+      mcp({ res, message, sendJson }) {
+        if (message?.method === 'initialize') {
+          initCalls += 1;
+          sendJson(200, {
+            jsonrpc: '2.0',
+            id: message.id,
+            result: { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'io.foragent/foragent', version: '1.0.0' } },
+          }, { 'Mcp-Session-Id': `sess-ne503-${initCalls}` });
+          return true;
+        }
+        if (message?.method === 'notifications/initialized') {
+          if (initCalls === 1) {
+            bus.fire('init-1-done');
+          } else if (initCalls === 2) {
+            writeOAuthStore(storePath, serverMcpUrl, {
+              clientId: 'client-ne-503',
+              accessToken: 'tok-ne-503-1',
+              refreshToken: 'ref-ne-503-1',
+              expiresAt: 1,
+            });
+          }
+          res.writeHead(202);
+          res.end();
+          return true;
+        }
+        if (Array.isArray(message)) {
+          batchPosts += 1;
+          if (batchPosts === 1) {
+            sendJson(404, { jsonrpc: '2.0', error: { code: -32000, message: 'Session not found' }, id: null });
+            return true;
+          }
+          sendJson(200, [
+            okToolResult(message[0].id, { ok: true, attempt: 2 }),
+            okToolResult(message[1].id, { ok: true, attempt: 2 }),
+          ]);
+          return true;
+        }
+        return false;
+      },
+      async token({ sendJson }) {
+        tokenCalls += 1;
+        if (tokenCalls === 1) {
+          bus.fire('token-held');
+          await tokenGate;
+          sendJson(503, { error: 'server_error' });
+          return;
+        }
+        sendJson(200, {
+          access_token: 'tok-ne-503-2',
+          token_type: 'Bearer',
+          expires_in: 3600,
+          refresh_token: 'ref-ne-503-2',
+        });
+      },
+    });
+    serverMcpUrl = srv.mcpUrl;
+    writeOAuthStore(storePath, srv.mcpUrl, {
+      clientId: 'client-ne-503',
+      accessToken: 'tok-ne-503-1',
+      refreshToken: 'ref-ne-503-1',
+      expiresAt: Date.now() + 3_600_000,
+    });
+
+    const bridge = startOAuthBridgeProcess(t, srv.mcpUrl, storePath, { bridgeOptions: QUICK_RETRIES });
+    bridge.send({ ...INIT_REQUEST, id: 1130 });
+    await bridge.waitForId(1130);
+    bridge.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+    await bus.when('init-1-done');
+
+    bridge.send([toolCall(1131, 'foragent_listen'), toolCall(1132, 'foragent_doctor')]);
+    await bus.when('token-held');
+    await bridge.sendAndWaitProcessed({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 1131 } });
+    releaseToken();
+
+    const doctorRes = await bridge.waitForId(1132);
+    bridge.send(toolCall(1133, 'foragent_get_room', { roomId: 'r1' }));
+    await bridge.waitForId(1133);
+
+    assert.equal(batchPosts, 1, 'N-e (404 + 503 refresh): must POST tool batch once');
+    assert.deepEqual(doctorRes, { jsonrpc: '2.0', id: 1132, error: FIX3_SESSION_EXPIRED }, 'N-e (404 + 503 refresh): doctor gets session expired, not 503');
+    assert.equal(bridge.messages.filter((m) => m.id === 1131).length, 0, 'N-e (404 + 503 refresh): cancelled listen gets no answer');
+  }
+});
+
+test('N-f: batch [listen, doctor] getting 401 posts once when listen is cancelled (a) before 401 refresh or (b) during 401 refresh', async (t) => {
+  // (a) Cancelled before 401 refresh starts
+  {
+    const bus = createBarrierBus();
+    let release401;
+    const gate401 = new Promise((resolve) => { release401 = resolve; });
+    let batchPosts = 0;
+    const srv = await startOAuthBridgeServer(t, {
+      async mcp({ origin, message, sendJson }) {
+        if (Array.isArray(message)) {
+          batchPosts += 1;
+          if (batchPosts === 1) {
+            bus.fire('batch-arrived');
+            await gate401;
+            sendJson(401, { error: 'invalid_token' }, {
+              'WWW-Authenticate': `Bearer error="invalid_token", resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"`,
+            });
+            return true;
+          }
+          sendJson(200, [
+            okToolResult(message[0].id, { ok: true, attempt: 2 }),
+            okToolResult(message[1].id, { ok: true, attempt: 2 }),
+          ]);
+          return true;
+        }
+        return false;
+      },
+    });
+    const dir = mkdtempSync(join(tmpdir(), 'foragent-nf-a-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const storePath = join(dir, 'bridge-auth.json');
+    writeOAuthStore(storePath, srv.mcpUrl, {
+      clientId: 'client-nf-a',
+      accessToken: 'tok-nf-a',
+      refreshToken: 'ref-nf-a',
+      expiresAt: Date.now() + 3_600_000,
+    });
+    const bridge = startOAuthBridgeProcess(t, srv.mcpUrl, storePath, { bridgeOptions: QUICK_RETRIES });
+
+    bridge.send([toolCall(1201, 'foragent_listen'), toolCall(1202, 'foragent_doctor')]);
+    await bus.when('batch-arrived');
+    await bridge.sendAndWaitProcessed({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 1201 } });
+    release401();
+
+    const doctorRes = await bridge.waitForId(1202);
+    bridge.send(toolCall(1203, 'foragent_get_room', { roomId: 'r1' }));
+    await bridge.waitForId(1203);
+
+    assert.equal(batchPosts, 1, 'N-f (a): must POST tool batch once');
+    assert.equal(srv.counts.token, 0, 'N-f (a): must not start 401 refresh when send-once already cancelled');
+    assert.deepEqual(doctorRes, { jsonrpc: '2.0', id: 1202, error: { code: -32000, message: 'Remote MCP HTTP 401' } });
+    assert.equal(bridge.messages.filter((m) => m.id === 1201).length, 0, 'N-f (a): cancelled listen id gets no answer');
+  }
+
+  // (b) Cancelled while 401 refresh is in flight
+  {
+    const bus = createBarrierBus();
+    let releaseToken;
+    const tokenGate = new Promise((resolve) => { releaseToken = resolve; });
+    let batchPosts = 0;
+    const srv = await startOAuthBridgeServer(t, {
+      mcp({ origin, message, sendJson }) {
+        if (Array.isArray(message)) {
+          batchPosts += 1;
+          if (batchPosts === 1) {
+            sendJson(401, { jsonrpc: '2.0', error: { code: -32000, message: 'Unauthorized' }, id: null }, {
+              'WWW-Authenticate': `Bearer error="invalid_token", resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"`,
+            });
+            return true;
+          }
+          sendJson(200, [
+            okToolResult(message[0].id, { ok: true, attempt: 2 }),
+            okToolResult(message[1].id, { ok: true, attempt: 2 }),
+          ]);
+          return true;
+        }
+        return false;
+      },
+      async token({ sendJson }) {
+        bus.fire('token-held');
+        await tokenGate;
+        sendJson(200, {
+          access_token: 'tok-nf-b-2',
+          token_type: 'Bearer',
+          expires_in: 3600,
+          refresh_token: 'ref-nf-b-2',
+        });
+      },
+    });
+    const dir = mkdtempSync(join(tmpdir(), 'foragent-nf-b-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const storePath = join(dir, 'bridge-auth.json');
+    writeOAuthStore(storePath, srv.mcpUrl, {
+      clientId: 'client-nf-b',
+      accessToken: 'tok-nf-b-1',
+      refreshToken: 'ref-nf-b-1',
+      expiresAt: Date.now() + 3_600_000,
+    });
+    const bridge = startOAuthBridgeProcess(t, srv.mcpUrl, storePath, { bridgeOptions: QUICK_RETRIES });
+
+    bridge.send([toolCall(1211, 'foragent_listen'), toolCall(1212, 'foragent_doctor')]);
+    await bus.when('token-held');
+    await bridge.sendAndWaitProcessed({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 1211 } });
+    releaseToken();
+
+    const doctorRes = await bridge.waitForId(1212);
+    bridge.send(toolCall(1213, 'foragent_get_room', { roomId: 'r1' }));
+    await bridge.waitForId(1213);
+
+    assert.equal(batchPosts, 1, 'N-f (b): must POST tool batch once');
+    assert.deepEqual(doctorRes, { jsonrpc: '2.0', id: 1212, error: { code: -32000, message: 'Unauthorized' } });
+    assert.equal(bridge.messages.filter((m) => m.id === 1211).length, 0, 'N-f (b): cancelled listen id gets no answer');
+  }
+
+  // (c) Cancelled while 401 refresh is in flight and /token then fails 503: sibling still gets original 401 (not 503).
+  {
+    const bus = createBarrierBus();
+    let releaseToken;
+    const tokenGate = new Promise((resolve) => { releaseToken = resolve; });
+    let batchPosts = 0;
+    const srv = await startOAuthBridgeServer(t, {
+      mcp({ origin, message, sendJson }) {
+        if (Array.isArray(message)) {
+          batchPosts += 1;
+          if (batchPosts === 1) {
+            sendJson(401, { jsonrpc: '2.0', error: { code: -32000, message: 'Unauthorized' }, id: null }, {
+              'WWW-Authenticate': `Bearer error="invalid_token", resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"`,
+            });
+            return true;
+          }
+          sendJson(200, [
+            okToolResult(message[0].id, { ok: true, attempt: 2 }),
+            okToolResult(message[1].id, { ok: true, attempt: 2 }),
+          ]);
+          return true;
+        }
+        return false;
+      },
+      async token({ sendJson }) {
+        bus.fire('token-held');
+        await tokenGate;
+        sendJson(503, { error: 'server_error' });
+      },
+    });
+    const dir = mkdtempSync(join(tmpdir(), 'foragent-nf-c-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const storePath = join(dir, 'bridge-auth.json');
+    writeOAuthStore(storePath, srv.mcpUrl, {
+      clientId: 'client-nf-c',
+      accessToken: 'tok-nf-c-1',
+      refreshToken: 'ref-nf-c-1',
+      expiresAt: Date.now() + 3_600_000,
+    });
+    const bridge = startOAuthBridgeProcess(t, srv.mcpUrl, storePath, { bridgeOptions: QUICK_RETRIES });
+
+    bridge.send([toolCall(1221, 'foragent_listen'), toolCall(1222, 'foragent_doctor')]);
+    await bus.when('token-held');
+    await bridge.sendAndWaitProcessed({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 1221 } });
+    releaseToken();
+
+    const doctorRes = await bridge.waitForId(1222);
+    bridge.send(toolCall(1223, 'foragent_get_room', { roomId: 'r1' }));
+    await bridge.waitForId(1223);
+
+    assert.equal(batchPosts, 1, 'N-f (c 401 + 503 refresh): must POST tool batch once');
+    assert.deepEqual(doctorRes, { jsonrpc: '2.0', id: 1222, error: { code: -32000, message: 'Unauthorized' } }, 'N-f (c): doctor gets 401 error, not 503');
+    assert.equal(bridge.messages.filter((m) => m.id === 1221).length, 0, 'N-f (c): cancelled listen id gets no answer');
+  }
+});
+
+test('N-g: batch [listen, doctor] getting 429 posts once when listen is cancelled during 429 wait or during post-429 token refresh', async (t) => {
+  // 1. Cancelled during 429 wait (Retry-After: 1)
+  {
+    const bus = createBarrierBus();
+    let batchPosts = 0;
+    const srv = await startOAuthBridgeServer(t, {
+      mcp({ message, sendJson }) {
+        if (Array.isArray(message)) {
+          batchPosts += 1;
+          if (batchPosts === 1) {
+            sendJson(429, { jsonrpc: '2.0', error: { code: -32000, message: 'Rate limit exceeded' }, id: null }, {
+              'Retry-After': '1',
+            });
+            bus.fire('429-sent');
+            return true;
+          }
+          sendJson(200, [
+            okToolResult(message[0].id, { ok: true, attempt: 2 }),
+            okToolResult(message[1].id, { ok: true, attempt: 2 }),
+          ]);
+          return true;
+        }
+        return false;
+      },
+    });
+    const dir = mkdtempSync(join(tmpdir(), 'foragent-ng-wait-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const storePath = join(dir, 'bridge-auth.json');
+    writeOAuthStore(storePath, srv.mcpUrl, {
+      clientId: 'client-ng-1',
+      accessToken: 'tok-ng-1',
+      refreshToken: 'ref-ng-1',
+      expiresAt: Date.now() + 3_600_000,
+    });
+    const bridge = startOAuthBridgeProcess(t, srv.mcpUrl, storePath, { bridgeOptions: QUICK_RETRIES });
+
+    bridge.send([toolCall(1301, 'foragent_listen'), toolCall(1302, 'foragent_doctor')]);
+    await bus.when('429-sent');
+    await pause(100); // Ensure the bridge has finished reading the 429 body and entered waitWithCancel.
+    await bridge.sendAndWaitProcessed({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 1301 } });
+
+    const doctorRes = await bridge.waitForId(1302);
+    bridge.send(toolCall(1303, 'foragent_get_room', { roomId: 'r1' }));
+    await bridge.waitForId(1303);
+
+    assert.equal(batchPosts, 1, 'N-g (429 wait): must POST tool batch once');
+    assert.deepEqual(doctorRes, { jsonrpc: '2.0', id: 1302, error: { code: -32000, message: 'Rate limit exceeded' } });
+    assert.equal(bridge.messages.filter((m) => m.id === 1301).length, 0, 'N-g (429 wait): cancelled listen id gets no answer');
+  }
+
+  // 2. Twin row: cancelled during token refresh right after 429 wait
+  {
+    const bus = createBarrierBus();
+    let releaseToken;
+    const tokenGate = new Promise((resolve) => { releaseToken = resolve; });
+    let batchPosts = 0;
+    const dir = mkdtempSync(join(tmpdir(), 'foragent-ng-refresh-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const storePath = join(dir, 'bridge-auth.json');
+    let serverMcpUrl;
+
+    const srv = await startOAuthBridgeServer(t, {
+      mcp({ message, sendJson }) {
+        if (Array.isArray(message)) {
+          batchPosts += 1;
+          if (batchPosts === 1) {
+            writeOAuthStore(storePath, serverMcpUrl, {
+              clientId: 'client-ng-2',
+              accessToken: 'tok-ng-2',
+              refreshToken: 'ref-ng-2',
+              expiresAt: 1,
+            });
+            sendJson(429, { jsonrpc: '2.0', error: { code: -32000, message: 'Rate limit exceeded' }, id: null }, {
+              'Retry-After': '0',
+            });
+            return true;
+          }
+          sendJson(200, [
+            okToolResult(message[0].id, { ok: true, attempt: 2 }),
+            okToolResult(message[1].id, { ok: true, attempt: 2 }),
+          ]);
+          return true;
+        }
+        return false;
+      },
+      async token({ sendJson }) {
+        bus.fire('token-held');
+        await tokenGate;
+        sendJson(200, {
+          access_token: 'tok-ng-2-new',
+          token_type: 'Bearer',
+          expires_in: 3600,
+          refresh_token: 'ref-ng-2-new',
+        });
+      },
+    });
+    serverMcpUrl = srv.mcpUrl;
+    writeOAuthStore(storePath, srv.mcpUrl, {
+      clientId: 'client-ng-2',
+      accessToken: 'tok-ng-2',
+      refreshToken: 'ref-ng-2',
+      expiresAt: Date.now() + 3_600_000,
+    });
+    const bridge = startOAuthBridgeProcess(t, srv.mcpUrl, storePath, { bridgeOptions: QUICK_RETRIES });
+
+    bridge.send([toolCall(1311, 'foragent_listen'), toolCall(1312, 'foragent_doctor')]);
+    await bus.when('token-held');
+    await bridge.sendAndWaitProcessed({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 1311 } });
+    releaseToken();
+
+    const doctorRes = await bridge.waitForId(1312);
+    bridge.send(toolCall(1313, 'foragent_get_room', { roomId: 'r1' }));
+    await bridge.waitForId(1313);
+
+    assert.equal(batchPosts, 1, 'N-g (post-429 refresh): must POST tool batch once');
+    assert.deepEqual(doctorRes, { jsonrpc: '2.0', id: 1312, error: { code: -32000, message: 'Rate limit exceeded' } });
+    assert.equal(bridge.messages.filter((m) => m.id === 1311).length, 0, 'N-g (post-429 refresh): cancelled listen id gets no answer');
+  }
+
+  // 3. Failing 503 refresh after 429 wait while listen is cancelled: sibling still gets original 429 (not 503).
+  {
+    const bus = createBarrierBus();
+    let releaseToken;
+    const tokenGate = new Promise((resolve) => { releaseToken = resolve; });
+    let batchPosts = 0;
+    let tokenCalls = 0;
+    const dir = mkdtempSync(join(tmpdir(), 'foragent-ng-503-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const storePath = join(dir, 'bridge-auth.json');
+    let serverMcpUrl;
+
+    const srv = await startOAuthBridgeServer(t, {
+      mcp({ message, sendJson }) {
+        if (Array.isArray(message)) {
+          batchPosts += 1;
+          if (batchPosts === 1) {
+            writeOAuthStore(storePath, serverMcpUrl, {
+              clientId: 'client-ng-3',
+              accessToken: 'tok-ng-3',
+              refreshToken: 'ref-ng-3',
+              expiresAt: 1,
+            });
+            sendJson(429, { jsonrpc: '2.0', error: { code: -32000, message: 'Rate limit exceeded' }, id: null }, {
+              'Retry-After': '0',
+            });
+            return true;
+          }
+          sendJson(200, [
+            okToolResult(message[0].id, { ok: true, attempt: 2 }),
+            okToolResult(message[1].id, { ok: true, attempt: 2 }),
+          ]);
+          return true;
+        }
+        return false;
+      },
+      async token({ sendJson }) {
+        tokenCalls += 1;
+        if (tokenCalls === 1) {
+          bus.fire('token-held');
+          await tokenGate;
+          sendJson(503, { error: 'server_error' });
+          return;
+        }
+        sendJson(200, {
+          access_token: 'tok-ng-3-new',
+          token_type: 'Bearer',
+          expires_in: 3600,
+          refresh_token: 'ref-ng-3-new',
+        });
+      },
+    });
+    serverMcpUrl = srv.mcpUrl;
+    writeOAuthStore(storePath, srv.mcpUrl, {
+      clientId: 'client-ng-3',
+      accessToken: 'tok-ng-3',
+      refreshToken: 'ref-ng-3',
+      expiresAt: Date.now() + 3_600_000,
+    });
+    const bridge = startOAuthBridgeProcess(t, srv.mcpUrl, storePath, { bridgeOptions: QUICK_RETRIES });
+
+    bridge.send([toolCall(1321, 'foragent_listen'), toolCall(1322, 'foragent_doctor')]);
+    await bus.when('token-held');
+    await bridge.sendAndWaitProcessed({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 1321 } });
+    releaseToken();
+
+    const doctorRes = await bridge.waitForId(1322);
+    bridge.send(toolCall(1323, 'foragent_get_room', { roomId: 'r1' }));
+    await bridge.waitForId(1323);
+
+    assert.equal(batchPosts, 1, 'N-g (429 + 503 refresh): must POST tool batch once');
+    assert.deepEqual(doctorRes, { jsonrpc: '2.0', id: 1322, error: { code: -32000, message: 'Rate limit exceeded' } }, 'N-g (429 + 503 refresh): doctor gets 429 error, not 503');
+    assert.equal(bridge.messages.filter((m) => m.id === 1321).length, 0, 'N-g (429 + 503 refresh): cancelled listen id gets no answer');
+  }
+});
+
+test('N-h: control batch [listen, doctor] where doctor is cancelled during 401 refresh, 429 wait, or post-reset refresh replays and delivers listen', async (t) => {
+  // 1. Doctor cancelled during 401 refresh
+  {
+    const bus = createBarrierBus();
+    let releaseToken;
+    const tokenGate = new Promise((resolve) => { releaseToken = resolve; });
+    let batchPosts = 0;
+    const srv = await startOAuthBridgeServer(t, {
+      mcp({ origin, message, sendJson }) {
+        if (Array.isArray(message)) {
+          batchPosts += 1;
+          if (batchPosts === 1) {
+            sendJson(401, { error: 'invalid_token' }, {
+              'WWW-Authenticate': `Bearer error="invalid_token", resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"`,
+            });
+            return true;
+          }
+          sendJson(200, [
+            okToolResult(message[0].id, { ok: true, replayed: '401' }),
+            okToolResult(message[1].id, { ok: true, replayed: '401' }),
+          ]);
+          return true;
+        }
+        return false;
+      },
+      async token({ sendJson }) {
+        bus.fire('token-held');
+        await tokenGate;
+        sendJson(200, { access_token: 'tok-nh-401-2', token_type: 'Bearer', expires_in: 3600, refresh_token: 'ref-nh-401-2' });
+      },
+    });
+    const dir = mkdtempSync(join(tmpdir(), 'foragent-nh-401-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const storePath = join(dir, 'bridge-auth.json');
+    writeOAuthStore(storePath, srv.mcpUrl, { clientId: 'c', accessToken: 't1', refreshToken: 'r1', expiresAt: Date.now() + 3_600_000 });
+    const bridge = startOAuthBridgeProcess(t, srv.mcpUrl, storePath, { bridgeOptions: QUICK_RETRIES });
+
+    bridge.send([toolCall(1401, 'foragent_listen'), toolCall(1402, 'foragent_doctor')]);
+    await bus.when('token-held');
+    await bridge.sendAndWaitProcessed({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 1402 } });
+    releaseToken();
+
+    const listenRes = await bridge.waitForId(1401);
+    bridge.send(toolCall(1403, 'foragent_get_room', { roomId: 'r1' }));
+    await bridge.waitForId(1403);
+
+    assert.equal(batchPosts, 2, 'N-h (401): batch replays');
+    assert.deepEqual(listenRes, okToolResult(1401, { ok: true, replayed: '401' }));
+    assert.equal(bridge.messages.filter((m) => m.id === 1402).length, 0, 'N-h (401): cancelled doctor gets nothing');
+  }
+
+  // 2. Doctor cancelled during 429 wait
+  {
+    const bus = createBarrierBus();
+    let batchPosts = 0;
+    const srv = await startOAuthBridgeServer(t, {
+      mcp({ message, sendJson }) {
+        if (Array.isArray(message)) {
+          batchPosts += 1;
+          if (batchPosts === 1) {
+            sendJson(429, { jsonrpc: '2.0', error: { code: -32000, message: 'Rate limit exceeded' }, id: null }, {
+              'Retry-After': '1',
+            });
+            bus.fire('429-sent');
+            return true;
+          }
+          sendJson(200, [
+            okToolResult(message[0].id, { ok: true, replayed: '429' }),
+            okToolResult(message[1].id, { ok: true, replayed: '429' }),
+          ]);
+          return true;
+        }
+        return false;
+      },
+    });
+    const dir = mkdtempSync(join(tmpdir(), 'foragent-nh-429-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const storePath = join(dir, 'bridge-auth.json');
+    writeOAuthStore(storePath, srv.mcpUrl, { clientId: 'c', accessToken: 't1', refreshToken: 'r1', expiresAt: Date.now() + 3_600_000 });
+    const bridge = startOAuthBridgeProcess(t, srv.mcpUrl, storePath, { bridgeOptions: QUICK_RETRIES });
+
+    bridge.send([toolCall(1411, 'foragent_listen'), toolCall(1412, 'foragent_doctor')]);
+    await bus.when('429-sent');
+    await pause(100); // Ensure the bridge has entered waitWithCancel before cancelling doctor.
+    await bridge.sendAndWaitProcessed({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 1412 } });
+
+    const listenRes = await bridge.waitForId(1411);
+    bridge.send(toolCall(1413, 'foragent_get_room', { roomId: 'r1' }));
+    await bridge.waitForId(1413);
+
+    assert.equal(batchPosts, 2, 'N-h (429): batch replays');
+    assert.deepEqual(listenRes, okToolResult(1411, { ok: true, replayed: '429' }));
+    assert.equal(bridge.messages.filter((m) => m.id === 1412).length, 0, 'N-h (429): cancelled doctor gets nothing');
+  }
+
+  // 3. Doctor cancelled during post-reset refresh
+  {
+    const bus = createBarrierBus();
+    let releaseToken;
+    const tokenGate = new Promise((resolve) => { releaseToken = resolve; });
+    let initCalls = 0;
+    let batchPosts = 0;
+    const dir = mkdtempSync(join(tmpdir(), 'foragent-nh-reset-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const storePath = join(dir, 'bridge-auth.json');
+    let serverMcpUrl;
+
+    const srv = await startOAuthBridgeServer(t, {
+      mcp({ res, message, sendJson }) {
+        if (message?.method === 'initialize') {
+          initCalls += 1;
+          sendJson(200, {
+            jsonrpc: '2.0',
+            id: message.id,
+            result: { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'io.foragent/foragent', version: '1.0.0' } },
+          }, { 'Mcp-Session-Id': `sess-nh-${initCalls}` });
+          return true;
+        }
+        if (message?.method === 'notifications/initialized') {
+          if (initCalls === 1) bus.fire('init-1-done');
+          else if (initCalls === 2) {
+            writeOAuthStore(storePath, serverMcpUrl, { clientId: 'c', accessToken: 't1', refreshToken: 'r1', expiresAt: 1 });
+          }
+          res.writeHead(202);
+          res.end();
+          return true;
+        }
+        if (Array.isArray(message)) {
+          batchPosts += 1;
+          if (batchPosts === 1) {
+            sendJson(404, { jsonrpc: '2.0', error: { code: -32000, message: 'Session not found' }, id: null });
+            return true;
+          }
+          sendJson(200, [
+            okToolResult(message[0].id, { ok: true, replayed: 'reset' }),
+            okToolResult(message[1].id, { ok: true, replayed: 'reset' }),
+          ]);
+          return true;
+        }
+        return false;
+      },
+      async token({ sendJson }) {
+        bus.fire('token-held');
+        await tokenGate;
+        sendJson(200, { access_token: 'tok-nh-reset-2', token_type: 'Bearer', expires_in: 3600, refresh_token: 'ref-nh-reset-2' });
+      },
+    });
+    serverMcpUrl = srv.mcpUrl;
+    writeOAuthStore(storePath, srv.mcpUrl, { clientId: 'c', accessToken: 't1', refreshToken: 'r1', expiresAt: Date.now() + 3_600_000 });
+    const bridge = startOAuthBridgeProcess(t, srv.mcpUrl, storePath, { bridgeOptions: QUICK_RETRIES });
+
+    bridge.send({ ...INIT_REQUEST, id: 1420 });
+    await bridge.waitForId(1420);
+    bridge.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+    await bus.when('init-1-done');
+
+    bridge.send([toolCall(1421, 'foragent_listen'), toolCall(1422, 'foragent_doctor')]);
+    await bus.when('token-held');
+    await bridge.sendAndWaitProcessed({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 1422 } });
+    releaseToken();
+
+    const listenRes = await bridge.waitForId(1421);
+    bridge.send(toolCall(1423, 'foragent_get_room', { roomId: 'r1' }));
+    await bridge.waitForId(1423);
+
+    assert.equal(batchPosts, 2, 'N-h (reset): batch replays');
+    assert.deepEqual(listenRes, okToolResult(1421, { ok: true, replayed: 'reset' }));
+    assert.equal(bridge.messages.filter((m) => m.id === 1422).length, 0, 'N-h (reset): cancelled doctor gets nothing');
+  }
+});
+
+test('N-i: 401 refresh failing with transient 503 on safeToRetry foragent_doctor does not retry loop (bridgeNoRetry)', async (t) => {
+  let doctorPosts = 0;
+  const srv = await startOAuthBridgeServer(t, {
+    mcp({ origin, message, sendJson }) {
+      if (message?.id === 1501) {
+        doctorPosts += 1;
+        sendJson(401, { error: 'invalid_token' }, {
+          'WWW-Authenticate': `Bearer error="invalid_token", resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"`,
+        });
+        return true;
+      }
+      return false;
+    },
+    token({ sendJson }) {
+      sendJson(503, { error: 'temporarily_unavailable' });
+    },
+    register({ sendJson }) {
+      sendJson(503, { error: 'temporarily_unavailable' });
+    },
+  });
+  const dir = mkdtempSync(join(tmpdir(), 'foragent-ni-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const storePath = join(dir, 'bridge-auth.json');
+  writeOAuthStore(storePath, srv.mcpUrl, {
+    clientId: 'client-ni',
+    accessToken: 'stale-tok-ni',
+    refreshToken: 'refresh-ni',
+    expiresAt: Date.now() + 3_600_000,
+  });
+  const bridge = startOAuthBridgeProcess(t, srv.mcpUrl, storePath, { bridgeOptions: QUICK_RETRIES });
+
+  bridge.send(toolCall(1501, 'foragent_doctor'));
+  const res = await bridge.waitForId(1501);
+  await pause(80);
+
+  assert.equal(doctorPosts, 1, 'N-i: exactly 1 MCP POST');
+  assert.equal(srv.counts.token, 1, 'N-i: exactly 1 /token POST');
+  assert.equal(bridge.messages.filter((m) => m.id === 1501).length, 1, 'N-i: exactly 1 error response');
+  assert.ok(res.error, 'N-i: response must be an error');
 });
