@@ -244,14 +244,19 @@ wheels = [
 
 [[package]]
 name = "foragent"
-version = "0.2.0"
+version = "0.2.1"
 source = { editable = "." }
 dependencies = [
+    { name = "httpx2", version = "2.14.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
+    { name = "httpx2", version = "2.16.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "mcp" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "mcp", specifier = ">=2.0.0,<3.0.0" }]
+requires-dist = [
+    { name = "httpx2", specifier = ">=2.14,<3" },
+    { name = "mcp", specifier = ">=2.0.0,<3.0.0" },
+]
 
 [[package]]
 name = "h11"

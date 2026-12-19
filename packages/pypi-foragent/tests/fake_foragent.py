@@ -7,6 +7,7 @@ import hashlib
 import json
 import secrets
 import threading
+import time
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -23,6 +24,19 @@ class FakeForAgent:
         self.refresh_tokens: dict[str, str] = {}
         self.secrets: set[str] = set()
         self.decline = False
+        # Opt-in knobs for the bridge sign-in tests; the defaults keep the login tests' behaviour.
+        self.expires_in = 3600
+        self.refuse_refresh = False
+        self.reject_all_tokens = False
+        # enforce_expiry refuses an access token past its expires_in, as a real server does.
+        self.enforce_expiry = False
+        self._token_expiry: dict[str, float] = {}
+        # rpc_hook(handler, message) may answer an authorized MCP post itself and return True.
+        self.rpc_hook: Any = None
+        # post_hook(handler, message) runs before the token check of an MCP post and may answer it itself.
+        self.post_hook: Any = None
+        # discovery_gate (a threading.Event) holds the protected resource metadata answer until set.
+        self.discovery_gate: Any = None
         self._codes: dict[str, tuple[str, str]] = {}
         self._lock = threading.Lock()
         fake = self
@@ -48,7 +62,7 @@ class FakeForAgent:
             def _authorized(self) -> bool:
                 bearer = (self.headers.get("Authorization") or "").removeprefix("Bearer ")
                 with fake._lock:
-                    if bearer in fake.access_tokens:
+                    if bearer in fake.access_tokens and not fake.reject_all_tokens and not fake._expired(bearer):
                         return True
                 self._send(
                     401,
@@ -64,6 +78,8 @@ class FakeForAgent:
                 fake._count("requests")
                 url = urlparse(self.path)
                 if url.path.startswith("/.well-known/oauth-protected-resource"):
+                    if fake.discovery_gate is not None:
+                        fake.discovery_gate.wait(30)
                     self._send(
                         200,
                         {
@@ -138,6 +154,8 @@ class FakeForAgent:
                 elif path == "/token":
                     self._token({k: v[0] for k, v in parse_qs(raw.decode()).items()})
                 elif path == "/mcp":
+                    if fake.post_hook is not None and fake.post_hook(self, json.loads(raw)):
+                        return
                     if self._authorized():
                         self._rpc(json.loads(raw))
                 else:
@@ -154,7 +172,8 @@ class FakeForAgent:
                             fake.counts["code_exchange"] += 1
                             client_id = record[0]
                     elif form.get("grant_type") == "refresh_token":
-                        client_id = fake.refresh_tokens.pop(form.get("refresh_token", ""), None)
+                        fake.counts["refresh_attempt"] += 1
+                        client_id = None if fake.refuse_refresh else fake.refresh_tokens.pop(form.get("refresh_token", ""), None)
                         if client_id:
                             fake.counts["refresh"] += 1
                 if not client_id:
@@ -164,20 +183,26 @@ class FakeForAgent:
                 refresh_token = fake._issue("refresh")
                 with fake._lock:
                     fake.access_tokens.add(access_token)
+                    fake._token_expiry[access_token] = time.monotonic() + fake.expires_in
                     fake.refresh_tokens[refresh_token] = client_id
                 self._send(
                     200,
                     {
                         "access_token": access_token,
                         "token_type": "Bearer",
-                        "expires_in": 3600,
+                        "expires_in": fake.expires_in,
                         "refresh_token": refresh_token,
                         "scope": " ".join(SCOPES),
                     },
                 )
 
-            def _rpc(self, message: dict[str, Any]) -> None:
-                if message.get("method") == "initialize":
+            def _rpc(self, message: Any) -> None:
+                fake._count("mcp_post")
+                if fake.rpc_hook is not None and fake.rpc_hook(self, message):
+                    return
+                if not isinstance(message, dict):
+                    self._send(202)
+                elif message.get("method") == "initialize":
                     fake._count("initialize")
                     self._send(
                         200,
@@ -220,6 +245,30 @@ class FakeForAgent:
         with self._lock:
             self.secrets.add(value)
         return value
+
+    def refuse(self, handler: Any) -> None:
+        """Answer a post as the token check refuses it (for post_hook)."""
+        handler._send(
+            401,
+            {"error": "invalid_token"},
+            {
+                "WWW-Authenticate": 'Bearer error="invalid_token", '
+                f'resource_metadata="{self.origin}/.well-known/oauth-protected-resource/mcp"'
+            },
+        )
+
+    def valid_bearer(self, handler: Any) -> bool:
+        bearer = (handler.headers.get("Authorization") or "").removeprefix("Bearer ")
+        with self._lock:
+            return bool(bearer) and bearer in self.access_tokens and not self._expired(bearer)
+
+    def _expired(self, token: str) -> bool:
+        # Called with self._lock held.
+        return self.enforce_expiry and time.monotonic() > self._token_expiry.get(token, float("inf"))
+
+    def revoke_access_tokens(self) -> None:
+        with self._lock:
+            self.access_tokens.clear()
 
     def all_secrets(self) -> list[str]:
         with self._lock:

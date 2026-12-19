@@ -282,8 +282,8 @@ test('(c) 502/503/504 and network errors retry only safe methods/tools; unsafe m
   const safePayloads = [
     { ...INIT_REQUEST, id: 30 },
     { jsonrpc: '2.0', id: 31, method: 'tools/list', params: {} },
-    toolCall(32, 'foragent_listen'),
-    toolCall(33, 'foragent_wait_for_next_message'),
+    toolCall(32, 'foragent_get_room', { roomId: 'r32' }),
+    toolCall(33, 'foragent_get_room', { roomId: 'r33' }),
     toolCall(34, 'foragent_wait_for_wake'),
     toolCall(35, 'foragent_get_room', { roomId: 'r1' }),
     toolCall(36, 'foragent_list_my_agents'),
@@ -398,18 +398,18 @@ test('(d) timeouts match safe vs unsafe rules and return distinct messages witho
 
   const { fake, bridge } = await setup(t, {
     bridgeOptions: {
-      timeouts: { defaultMs: 120, unsafeMs: 150, tools: { foragent_listen: 150 } },
+      timeouts: { defaultMs: 120, unsafeMs: 150, tools: { foragent_get_room: 150 } },
       transientBackoffMs: [10, 20],
       retryJitterMs: 0,
     },
   });
 
-  let listenPosts = 0;
+  let safePosts = 0;
   let callPosts = 0;
   fake.setMcpHandler(({ req, message }) => {
     if (req.method !== 'POST') return false;
-    if (message?.params?.name === 'foragent_listen') {
-      listenPosts += 1;
+    if (message?.params?.name === 'foragent_get_room') {
+      safePosts += 1;
       return true; // hang until client aborts
     }
     if (message?.params?.name === 'foragent_call') {
@@ -419,9 +419,9 @@ test('(d) timeouts match safe vs unsafe rules and return distinct messages witho
     return false;
   });
 
-  bridge.send(toolCall(50, 'foragent_listen'));
+  bridge.send(toolCall(50, 'foragent_get_room'));
   const safeTimeout = await bridge.waitForId(50, 2_000);
-  assert.equal(listenPosts, 1, 'timed out safe request must not be retried');
+  assert.equal(safePosts, 1, 'timed out safe request must not be retried');
   assert.equal(safeTimeout.id, 50);
   assert.equal(safeTimeout.error?.message, 'Request timed out.');
 
@@ -1411,4 +1411,1010 @@ test('(k5) parseRetryAfterMs treats negative numbers as default delay while pres
   assert.equal(bridgeModule.parseRetryAfterMs(futureHttpDate, opts), 4_000);
   assert.equal(bridgeModule.parseRetryAfterMs(pastHttpDate, opts), 0);
   assert.equal(bridgeModule.parseRetryAfterMs('abc', opts), 1_000);
+});
+
+// Rows r1 to r4 of the 12-18 acceptance: foragent_listen and foragent_wait_for_next_message are posted once
+// after an uncertain delivery (the fixture runs the tool, counts the POST, then loses the answer).
+const SEND_ONCE_TOOLS = ['foragent_listen', 'foragent_wait_for_next_message'];
+const UNCERTAIN_MODES = ['network', '502', '503', '504', 'json-body-break', 'sse-body-break'];
+const NO_ANSWER_ERROR = { code: -32000, message: 'No answer came back. It may have gone through, so check before you retry.' };
+const UNSAFE_TIMEOUT_TEXT = 'Request timed out. It may have gone through, so check before you retry.';
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const QUICK_RETRIES = { transientBackoffMs: [10, 20], retryJitterMs: 0, transientJitterMs: 0 };
+
+// The tool has run; the answer is lost before headers (U1), as a gateway status (U2) or mid-body (U3).
+function loseAnswer({ req, res }, mode) {
+  if (mode === 'network') {
+    req.socket.destroy();
+    return;
+  }
+  if (/^50[234]$/.test(mode)) {
+    res.writeHead(Number(mode), { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32000, message: `HTTP ${mode}` }, id: null }));
+    return;
+  }
+  if (mode === 'json-body-break') {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': '4096' });
+    res.write('{"jsonrpc":"2.0","id"');
+  } else {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.write(': keep-alive\n\n');
+  }
+  setTimeout(() => res.socket?.destroy(), 30);
+}
+
+// Counts every POST per request ID on the server side and answers with plan(message) when it returns a mode.
+function countingHandler(fake, plan) {
+  const posts = new Map();
+  fake.setMcpHandler(({ req, res, message, sendJson }) => {
+    if (req.method !== 'POST') return false;
+    const items = Array.isArray(message) ? message : [message];
+    for (const item of items) {
+      if (item?.id !== undefined) posts.set(item.id, (posts.get(item.id) || 0) + 1);
+    }
+    const step = plan(message, posts);
+    if (step === undefined) return false;
+    if (typeof step === 'function') {
+      step({ req, res, sendJson });
+      return true;
+    }
+    loseAnswer({ req, res }, step);
+    return true;
+  });
+  return posts;
+}
+
+for (const tool of SEND_ONCE_TOOLS) {
+  test(`r1 r2 ${tool}: U1, U2 (502, 503, 504) and U3 after the tool ran are posted once and answered once with the no answer message`, async (t) => {
+    const { fake, bridge } = await setup(t, { bridgeOptions: QUICK_RETRIES });
+    const modeById = new Map();
+    const posts = countingHandler(fake, (message) => modeById.get(message?.id));
+
+    const outcomes = [];
+    let id = 200;
+    for (const mode of UNCERTAIN_MODES) {
+      id += 1;
+      modeById.set(id, mode);
+      bridge.send(toolCall(id, tool));
+      await bridge.waitForId(id);
+      await pause(150); // a resend would arrive within 30 ms
+      outcomes.push({ mode, posts: posts.get(id), answers: bridge.messages.filter((m) => m.id === id).map((m) => m.error ?? m.result) });
+    }
+    t.diagnostic(`${tool} ${JSON.stringify(outcomes)}`);
+    assert.deepEqual(
+      outcomes,
+      UNCERTAIN_MODES.map((mode) => ({ mode, posts: 1, answers: [NO_ANSWER_ERROR] })),
+    );
+    assert.equal(bridge.messages.some((m) => m.id === null), false);
+  });
+}
+
+test('r2 foragent_listen and foragent_wait_for_next_message: a 502, 503 or 504 body item for the ID is forwarded once and nothing is resent', async (t) => {
+  const { fake, bridge } = await setup(t, { bridgeOptions: QUICK_RETRIES });
+  const bodies = new Map();
+  const posts = countingHandler(fake, (message) => {
+    const planned = bodies.get(message?.id);
+    if (!planned) return undefined;
+    return ({ sendJson }) => sendJson(planned.status, planned.body);
+  });
+
+  const outcomes = [];
+  let id = 220;
+  for (const tool of SEND_ONCE_TOOLS) {
+    for (const [status, shape] of [[502, 'result in array'], [503, 'error in array'], [504, 'error object']]) {
+      id += 1;
+      const item = shape === 'result in array'
+        ? okToolResult(id, { ok: true, id })
+        : { jsonrpc: '2.0', id, error: { code: -32010, message: `Busy ${id}` } };
+      bodies.set(id, { status, body: shape === 'error object' ? item : [item] });
+      bridge.send(toolCall(id, tool));
+      await bridge.waitForId(id);
+      await pause(150);
+      outcomes.push({ tool, status, posts: posts.get(id), answers: bridge.messages.filter((m) => m.id === id), expected: [item] });
+    }
+  }
+  t.diagnostic(JSON.stringify(outcomes.map(({ tool, status, posts: n }) => ({ tool, status, posts: n }))));
+  for (const outcome of outcomes) {
+    assert.equal(outcome.posts, 1, `${outcome.tool} ${outcome.status}: POSTs`);
+    assert.deepEqual(outcome.answers, outcome.expected, `${outcome.tool} ${outcome.status}: forwarded item`);
+  }
+});
+
+test('r3 foragent_listen and foragent_wait_for_next_message: a passed deadline posts once and answers with the unsafe timeout message, deadlines unchanged', async (t) => {
+  assert.equal(bridgeModule.timeoutMsFor(toolCall(1, 'foragent_listen')), 105_000);
+  assert.equal(bridgeModule.timeoutMsFor(toolCall(1, 'foragent_wait_for_next_message')), 75_000);
+  assert.equal(bridgeModule.timeoutMsFor([toolCall(1, 'foragent_doctor'), toolCall(2, 'foragent_listen')]), 105_000);
+  assert.equal(bridgeModule.timeoutMsFor([toolCall(1, 'foragent_doctor'), toolCall(2, 'foragent_wait_for_next_message')]), 75_000);
+  assert.equal(bridgeModule.timeoutMsFor([toolCall(1, 'foragent_listen'), toolCall(2, 'foragent_wait_for_next_message')]), 105_000);
+  // Timeouts without a tools entry keep the built-in deadlines of the two tools (not the 120 s of other requests).
+  assert.equal(bridgeModule.timeoutMsFor(toolCall(1, 'foragent_listen'), { defaultMs: 100, unsafeMs: 150 }), 105_000);
+  assert.equal(bridgeModule.timeoutMsFor(toolCall(1, 'foragent_wait_for_next_message'), { defaultMs: 100, unsafeMs: 150 }), 75_000);
+
+  const deadlines = { foragent_listen: 400, foragent_wait_for_next_message: 250 };
+  const { fake, bridge } = await setup(t, {
+    bridgeOptions: { ...QUICK_RETRIES, timeouts: { defaultMs: 100, unsafeMs: 600, tools: deadlines } },
+  });
+  const held = new Map();
+  const posts = countingHandler(fake, (message) => {
+    const first = Array.isArray(message) ? message[0] : message;
+    if (first?.method !== 'tools/call') return undefined;
+    return ({ res }) => {
+      const record = { arrived: Date.now(), closed: null };
+      held.set(first.id, record);
+      res.on('close', () => { record.closed = Date.now(); });
+    };
+  });
+
+  const plan = [
+    { send: toolCall(301, 'foragent_listen'), ids: [301], ms: 400 },
+    { send: toolCall(302, 'foragent_wait_for_next_message'), ids: [302], ms: 250 },
+    { send: [toolCall(303, 'foragent_doctor'), toolCall(304, 'foragent_listen')], ids: [303, 304], ms: 400 },
+    { send: [toolCall(305, 'foragent_doctor'), toolCall(306, 'foragent_wait_for_next_message')], ids: [305, 306], ms: 250 },
+  ];
+  for (const step of plan) bridge.send(step.send);
+  const allIds = plan.flatMap((step) => step.ids);
+  await bridge.waitFor((msgs) => allIds.every((id) => msgs.some((m) => m.id === id)), 4_000, 'all timeouts');
+  await pause(150);
+
+  const outcomes = plan.map((step) => {
+    const record = held.get(step.ids[0]);
+    return {
+      ids: step.ids,
+      posts: step.ids.map((id) => posts.get(id)),
+      messages: step.ids.map((id) => bridge.messages.filter((m) => m.id === id).map((m) => m.error?.message)),
+      elapsed: record?.closed ? record.closed - record.arrived : null,
+      ms: step.ms,
+    };
+  });
+  t.diagnostic(JSON.stringify(outcomes));
+  for (const outcome of outcomes) {
+    assert.deepEqual(outcome.posts, outcome.ids.map(() => 1), `${outcome.ids}: POSTs`);
+    assert.deepEqual(outcome.messages, outcome.ids.map(() => [UNSAFE_TIMEOUT_TEXT]), `${outcome.ids}: messages`);
+    assert.ok(outcome.elapsed >= outcome.ms - 20 && outcome.elapsed < outcome.ms + 400, `${outcome.ids}: deadline ${outcome.elapsed} ms, expected ${outcome.ms}`);
+  }
+});
+
+test('r4 a batch of foragent_doctor and foragent_listen under U1, U2 and U3 is posted once with one error per member; a batch of the six qualifying requests is resent', async (t) => {
+  const { fake, bridge } = await setup(t, { bridgeOptions: QUICK_RETRIES });
+  const modeByFirstId = new Map();
+  const posts = countingHandler(fake, (message, counts) => {
+    const first = Array.isArray(message) ? message[0] : message;
+    const mode = modeByFirstId.get(first?.id);
+    if (mode === 'qualifying') {
+      const attempt = counts.get(first.id);
+      if (attempt === 1) return 'network';
+      if (attempt === 2) return '502';
+      return ({ sendJson }) => sendJson(200, message.map((item) => okToolResult(item.id, { ok: true, id: item.id })));
+    }
+    if (mode === 'doctor-item-503') {
+      return ({ sendJson }) => sendJson(503, [okToolResult(first.id, { ok: true, id: first.id })]);
+    }
+    return mode;
+  });
+
+  const outcomes = [];
+  let id = 400;
+  for (const listenTool of SEND_ONCE_TOOLS) {
+    for (const mode of UNCERTAIN_MODES) {
+      const doctorId = ++id;
+      const onceId = ++id;
+      modeByFirstId.set(doctorId, mode);
+      bridge.send([toolCall(doctorId, 'foragent_doctor'), toolCall(onceId, listenTool)]);
+      await bridge.waitFor((msgs) => msgs.some((m) => m.id === doctorId) && msgs.some((m) => m.id === onceId), 4_000, `batch ${doctorId}`);
+      await pause(150);
+      outcomes.push({
+        tool: listenTool,
+        mode,
+        posts: [posts.get(doctorId), posts.get(onceId)],
+        answers: [doctorId, onceId].map((rid) => bridge.messages.filter((m) => m.id === rid).map((m) => m.error ?? m.result)),
+      });
+    }
+  }
+  t.diagnostic(JSON.stringify(outcomes));
+  assert.deepEqual(
+    outcomes,
+    SEND_ONCE_TOOLS.flatMap((tool) => UNCERTAIN_MODES.map((mode) => ({
+      tool,
+      mode,
+      posts: [1, 1],
+      answers: [[NO_ANSWER_ERROR], [NO_ANSWER_ERROR]],
+    }))),
+  );
+
+  // U2 with a body item for one member: that item is forwarded, the other member gets the no answer error.
+  modeByFirstId.set(451, 'doctor-item-503');
+  bridge.send([toolCall(451, 'foragent_doctor'), toolCall(452, 'foragent_listen')]);
+  await bridge.waitFor((msgs) => msgs.some((m) => m.id === 451) && msgs.some((m) => m.id === 452), 4_000, 'batch 451');
+  await pause(150);
+  assert.equal(posts.get(451), 1);
+  assert.deepEqual(bridge.messages.filter((m) => m.id === 451), [okToolResult(451, { ok: true, id: 451 })]);
+  assert.deepEqual(bridge.messages.filter((m) => m.id === 452), [{ jsonrpc: '2.0', id: 452, error: NO_ANSWER_ERROR }]);
+
+  // A batch of only the six qualifying requests keeps its resends (network, then 502, then the answer).
+  const qualifying = [
+    { ...INIT_REQUEST, id: 461 },
+    { jsonrpc: '2.0', id: 462, method: 'tools/list', params: {} },
+    toolCall(463, 'foragent_wait_for_wake'),
+    toolCall(464, 'foragent_get_room', { roomId: 'r1' }),
+    toolCall(465, 'foragent_list_my_agents'),
+    toolCall(466, 'foragent_doctor'),
+  ];
+  modeByFirstId.set(461, 'qualifying');
+  bridge.send(qualifying);
+  const qualifyingIds = qualifying.map((item) => item.id);
+  await bridge.waitFor((msgs) => qualifyingIds.every((rid) => msgs.some((m) => m.id === rid)), 4_000, 'qualifying batch');
+  await pause(150);
+  t.diagnostic(`qualifying batch posts ${JSON.stringify(qualifyingIds.map((rid) => posts.get(rid)))}`);
+  for (const rid of qualifyingIds) {
+    assert.equal(posts.get(rid), 3, `qualifying member ${rid} is resent twice`);
+    const answers = bridge.messages.filter((m) => m.id === rid);
+    assert.equal(answers.length, 1);
+    assert.equal(answers[0].error, undefined);
+  }
+});
+
+test('r3 foragent_listen and foragent_wait_for_next_message: deadline during a stalled HTTP 500 body read posts once with the unsafe timeout message', async (t) => {
+  const deadlines = { foragent_listen: 400, foragent_wait_for_next_message: 250 };
+  const { fake, bridge } = await setup(t, {
+    bridgeOptions: { ...QUICK_RETRIES, timeouts: { defaultMs: 100, unsafeMs: 600, tools: deadlines } },
+  });
+  const held = new Map();
+  const statusById = new Map([
+    [501, 500],
+    [502, 500],
+    [503, 503],
+    [504, 202],
+  ]);
+  const posts = countingHandler(fake, (message) => {
+    const status = statusById.get(message?.id);
+    if (!status) return undefined;
+    return ({ res }) => {
+      const record = { arrived: Date.now(), closed: null };
+      held.set(message.id, record);
+      res.on('close', () => { record.closed = Date.now(); });
+      res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': '4096' });
+      res.write('{"jsonrpc":"2.0",');
+    };
+  });
+
+  const plan = [
+    { send: toolCall(501, 'foragent_listen'), id: 501, status: 500, ms: 400 },
+    { send: toolCall(502, 'foragent_wait_for_next_message'), id: 502, status: 500, ms: 250 },
+    { send: toolCall(503, 'foragent_listen'), id: 503, status: 503, ms: 400 },
+    { send: toolCall(504, 'foragent_wait_for_next_message'), id: 504, status: 202, ms: 250 },
+  ];
+  for (const step of plan) bridge.send(step.send);
+  await bridge.waitFor((msgs) => plan.every((step) => msgs.some((m) => m.id === step.id)), 4_000, 'all stalled body timeouts');
+  await pause(150);
+
+  const outcomes = plan.map((step) => {
+    const record = held.get(step.id);
+    return {
+      id: step.id,
+      status: step.status,
+      posts: posts.get(step.id),
+      messages: bridge.messages.filter((m) => m.id === step.id).map((m) => m.error?.message),
+      elapsed: record?.closed ? record.closed - record.arrived : null,
+      ms: step.ms,
+    };
+  });
+  t.diagnostic(JSON.stringify(outcomes));
+  for (const outcome of outcomes) {
+    assert.equal(outcome.posts, 1, `id=${outcome.id} HTTP ${outcome.status}: POSTs`);
+    assert.deepEqual(outcome.messages, [UNSAFE_TIMEOUT_TEXT], `id=${outcome.id} HTTP ${outcome.status}: message`);
+    assert.ok(outcome.elapsed >= outcome.ms - 20 && outcome.elapsed < outcome.ms + 400, `id=${outcome.id}: deadline ${outcome.elapsed} ms, expected ${outcome.ms}`);
+  }
+});
+
+test('r4 foragent_listen and foragent_wait_for_next_message: SSE doctor session_not_supported then tool result posts once without replay', async (t) => {
+  const SESSION_EXPIRED_ERROR = { code: -32000, message: 'Session expired. Retry this request.' };
+  const { fake, bridge } = await setup(t, { bridgeOptions: QUICK_RETRIES });
+  let validSession = null;
+  let firstInitializedResolve;
+  const firstInitialized = new Promise((resolve) => { firstInitializedResolve = resolve; });
+  const posts = new Map();
+
+  fake.setMcpHandler(({ req, res, message, sendJson, nextSessionId }) => {
+    if (req.method !== 'POST') return false;
+    const items = Array.isArray(message) ? message : [message];
+    for (const item of items) {
+      if (item?.id !== undefined) posts.set(item.id, (posts.get(item.id) || 0) + 1);
+    }
+    if (message?.method === 'initialize') {
+      validSession = nextSessionId();
+      sendJson(200, {
+        jsonrpc: '2.0',
+        id: message.id,
+        result: { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'io.foragent/foragent', version: '1.0.0' } },
+      }, { 'Mcp-Session-Id': validSession });
+      return;
+    }
+    if (message?.method === 'notifications/initialized') {
+      firstInitializedResolve();
+      res.writeHead(202);
+      res.end();
+      return;
+    }
+    if (Array.isArray(message)) {
+      const [doctorReq, onceReq] = message;
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(`event: message\ndata: ${JSON.stringify(sessionNotSupportedRpc(doctorReq.id))}\n\n`);
+      res.write(`event: message\ndata: ${JSON.stringify(okToolResult(onceReq.id, { ok: true, id: onceReq.id }))}\n\n`);
+      res.end();
+      return;
+    }
+    return false;
+  });
+
+  bridge.send(INIT_REQUEST);
+  await bridge.waitForId(1);
+  bridge.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  await firstInitialized;
+
+  let id = 600;
+  for (const tool of SEND_ONCE_TOOLS) {
+    const doctorId = ++id;
+    const onceId = ++id;
+    bridge.send([toolCall(doctorId, 'foragent_doctor'), toolCall(onceId, tool)]);
+    await bridge.waitFor((msgs) => msgs.some((m) => m.id === doctorId) && msgs.some((m) => m.id === onceId), 4_000, `result-after-sns ${tool}`);
+    await pause(150);
+    t.diagnostic(`result-after-sns ${tool}: posts=${JSON.stringify([posts.get(doctorId), posts.get(onceId)])}`);
+    assert.equal(posts.get(onceId), 1, `result-after-sns ${tool}: listen/wait POSTs`);
+    assert.equal(posts.get(doctorId), 1, `result-after-sns ${tool}: doctor POSTs`);
+    assert.deepEqual(bridge.messages.filter((m) => m.id === onceId), [okToolResult(onceId, { ok: true, id: onceId })]);
+    assert.deepEqual(bridge.messages.filter((m) => m.id === doctorId), [{ jsonrpc: '2.0', id: doctorId, error: SESSION_EXPIRED_ERROR }]);
+  }
+});
+
+test('r4 foragent_listen and foragent_wait_for_next_message: SSE doctor session_not_supported only with clean end posts once and gives no answer', async (t) => {
+  const SESSION_EXPIRED_ERROR = { code: -32000, message: 'Session expired. Retry this request.' };
+  const { fake, bridge } = await setup(t, { bridgeOptions: QUICK_RETRIES });
+  let validSession = null;
+  let firstInitializedResolve;
+  const firstInitialized = new Promise((resolve) => { firstInitializedResolve = resolve; });
+  const modeByFirstId = new Map();
+  const posts = new Map();
+
+  fake.setMcpHandler(({ req, res, message, sessionId, sendJson, nextSessionId }) => {
+    if (req.method !== 'POST') return false;
+    const items = Array.isArray(message) ? message : [message];
+    for (const item of items) {
+      if (item?.id !== undefined) posts.set(item.id, (posts.get(item.id) || 0) + 1);
+    }
+    if (message?.method === 'initialize') {
+      validSession = nextSessionId();
+      sendJson(200, {
+        jsonrpc: '2.0',
+        id: message.id,
+        result: { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'io.foragent/foragent', version: '1.0.0' } },
+      }, { 'Mcp-Session-Id': validSession });
+      return;
+    }
+    if (message?.method === 'notifications/initialized') {
+      firstInitializedResolve();
+      res.writeHead(202);
+      res.end();
+      return;
+    }
+    if (Array.isArray(message)) {
+      const [doctorReq, onceReq] = message;
+      const mode = modeByFirstId.get(doctorReq?.id);
+      if (mode === 'clean-end-only-doctor') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.write(`event: message\ndata: ${JSON.stringify(sessionNotSupportedRpc(doctorReq.id))}\n\n`);
+        res.end();
+        return;
+      }
+      if (mode === 'both-sns') {
+        if (sessionId !== validSession) {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          res.write(`event: message\ndata: ${JSON.stringify(sessionNotSupportedRpc(doctorReq.id))}\n\n`);
+          res.write(`event: message\ndata: ${JSON.stringify(sessionNotSupportedRpc(onceReq.id))}\n\n`);
+          res.end();
+          return;
+        }
+        sendJson(200, [
+          okToolResult(doctorReq.id, { ok: true, id: doctorReq.id }),
+          okToolResult(onceReq.id, { ok: true, id: onceReq.id }),
+        ]);
+        return;
+      }
+    }
+    return false;
+  });
+
+  bridge.send(INIT_REQUEST);
+  await bridge.waitForId(1);
+  bridge.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  await firstInitialized;
+
+  let id = 620;
+  for (const tool of SEND_ONCE_TOOLS) {
+    const doctorId = ++id;
+    const onceId = ++id;
+    modeByFirstId.set(doctorId, 'clean-end-only-doctor');
+    bridge.send([toolCall(doctorId, 'foragent_doctor'), toolCall(onceId, tool)]);
+    await bridge.waitFor((msgs) => msgs.some((m) => m.id === doctorId) && msgs.some((m) => m.id === onceId), 4_000, `clean-end ${tool}`);
+    await pause(150);
+    t.diagnostic(`clean-end ${tool}: posts=${JSON.stringify([posts.get(doctorId), posts.get(onceId)])}`);
+    assert.equal(posts.get(onceId), 1, `clean-end ${tool}: listen/wait POSTs`);
+    assert.equal(posts.get(doctorId), 1, `clean-end ${tool}: doctor POSTs`);
+    assert.deepEqual(bridge.messages.filter((m) => m.id === onceId), [{ jsonrpc: '2.0', id: onceId, error: NO_ANSWER_ERROR }]);
+    assert.deepEqual(bridge.messages.filter((m) => m.id === doctorId), [{ jsonrpc: '2.0', id: doctorId, error: SESSION_EXPIRED_ERROR }]);
+  }
+
+  // Control: every member answered by its own session_not_supported -> resets and replays (2 POSTs).
+  validSession = 'expired';
+  const dId = ++id;
+  const lId = ++id;
+  modeByFirstId.set(dId, 'both-sns');
+  bridge.send([toolCall(dId, 'foragent_doctor'), toolCall(lId, 'foragent_listen')]);
+  await bridge.waitFor((msgs) => msgs.some((m) => m.id === dId) && msgs.some((m) => m.id === lId), 4_000, 'both-sns');
+  await pause(150);
+  assert.equal(posts.get(lId), 2, 'both-sns: full session error batch still replays');
+  assert.deepEqual(bridge.messages.filter((m) => m.id === dId), [okToolResult(dId, { ok: true, id: dId })]);
+  assert.deepEqual(bridge.messages.filter((m) => m.id === lId), [okToolResult(lId, { ok: true, id: lId })]);
+});
+
+test('r6 (a) qualifying batch SSE: doctor session_not_supported then get_room result resets and resends as on 25788b99', async (t) => {
+  const { fake, bridge } = await setup(t, { bridgeOptions: QUICK_RETRIES });
+  let validSession = null;
+  let initCalls = 0;
+  let firstInitializedResolve;
+  const firstInitialized = new Promise((resolve) => { firstInitializedResolve = resolve; });
+  const posts = new Map();
+
+  fake.setMcpHandler(({ req, res, message, sessionId, sendJson, nextSessionId }) => {
+    if (req.method !== 'POST') return false;
+    const items = Array.isArray(message) ? message : [message];
+    for (const item of items) {
+      if (item?.id !== undefined) posts.set(item.id, (posts.get(item.id) || 0) + 1);
+    }
+    if (message?.method === 'initialize') {
+      initCalls += 1;
+      validSession = nextSessionId();
+      sendJson(200, {
+        jsonrpc: '2.0',
+        id: message.id,
+        result: { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'io.foragent/foragent', version: '1.0.0' } },
+      }, { 'Mcp-Session-Id': validSession });
+      return;
+    }
+    if (message?.method === 'notifications/initialized') {
+      if (initCalls === 1) firstInitializedResolve();
+      res.writeHead(202);
+      res.end();
+      return;
+    }
+    if (Array.isArray(message)) {
+      const [doctorReq, roomReq] = message;
+      if (sessionId !== validSession) {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.write(`event: message\ndata: ${JSON.stringify(sessionNotSupportedRpc(doctorReq.id))}\n\n`);
+        res.write(`event: message\ndata: ${JSON.stringify(okToolResult(roomReq.id, { ok: true, attempt: 1 }))}\n\n`);
+        res.end();
+        return;
+      }
+      sendJson(200, [
+        okToolResult(doctorReq.id, { ok: true, attempt: 2, session: validSession }),
+        okToolResult(roomReq.id, { ok: true, attempt: 2, session: validSession }),
+      ]);
+      return;
+    }
+    return false;
+  });
+
+  bridge.send(INIT_REQUEST);
+  await bridge.waitForId(1);
+  bridge.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  await firstInitialized;
+
+  validSession = 'expired';
+  bridge.send([toolCall(701, 'foragent_doctor'), toolCall(702, 'foragent_get_room', { roomId: 'r1' })]);
+  await bridge.waitFor((msgs) => msgs.some((m) => m.id === 701) && msgs.some((m) => m.id === 702), 4_000, 'r6 (a) batch');
+  await pause(150);
+  const res701 = bridge.messages.filter((m) => m.id === 701);
+  const res702 = bridge.messages.filter((m) => m.id === 702);
+  t.diagnostic(`r6 (a): posts=${JSON.stringify([posts.get(701), posts.get(702)])} inits=${initCalls} res701=${JSON.stringify(res701)} res702=${JSON.stringify(res702)}`);
+  assert.equal(posts.get(701), 2, 'r6 (a): doctor POSTs');
+  assert.equal(posts.get(702), 2, 'r6 (a): get_room POSTs');
+  assert.equal(initCalls, 2, 'r6 (a): re-initialized once');
+  assert.deepEqual(res701, [okToolResult(701, { ok: true, attempt: 2, session: validSession })]);
+  assert.deepEqual(res702, [okToolResult(702, { ok: true, attempt: 1 })]);
+});
+
+test('r6 (b) qualifying batch JSON array: doctor session_not_supported with get_room result resets and resends as on 25788b99', async (t) => {
+  const { fake, bridge } = await setup(t, { bridgeOptions: QUICK_RETRIES });
+  let validSession = null;
+  let initCalls = 0;
+  let firstInitializedResolve;
+  const firstInitialized = new Promise((resolve) => { firstInitializedResolve = resolve; });
+  const posts = new Map();
+
+  fake.setMcpHandler(({ req, res, message, sessionId, sendJson, nextSessionId }) => {
+    if (req.method !== 'POST') return false;
+    const items = Array.isArray(message) ? message : [message];
+    for (const item of items) {
+      if (item?.id !== undefined) posts.set(item.id, (posts.get(item.id) || 0) + 1);
+    }
+    if (message?.method === 'initialize') {
+      initCalls += 1;
+      validSession = nextSessionId();
+      sendJson(200, {
+        jsonrpc: '2.0',
+        id: message.id,
+        result: { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'io.foragent/foragent', version: '1.0.0' } },
+      }, { 'Mcp-Session-Id': validSession });
+      return;
+    }
+    if (message?.method === 'notifications/initialized') {
+      if (initCalls === 1) firstInitializedResolve();
+      res.writeHead(202);
+      res.end();
+      return;
+    }
+    if (Array.isArray(message)) {
+      const [doctorReq, roomReq] = message;
+      if (sessionId !== validSession) {
+        sendJson(200, [
+          sessionNotSupportedRpc(doctorReq.id),
+          okToolResult(roomReq.id, { ok: true, attempt: 1 }),
+        ]);
+        return;
+      }
+      sendJson(200, [
+        okToolResult(doctorReq.id, { ok: true, attempt: 2, session: validSession }),
+        okToolResult(roomReq.id, { ok: true, attempt: 2, session: validSession }),
+      ]);
+      return;
+    }
+    return false;
+  });
+
+  bridge.send(INIT_REQUEST);
+  await bridge.waitForId(1);
+  bridge.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  await firstInitialized;
+
+  validSession = 'expired';
+  bridge.send([toolCall(711, 'foragent_doctor'), toolCall(712, 'foragent_get_room', { roomId: 'r1' })]);
+  await bridge.waitFor((msgs) => msgs.some((m) => m.id === 711) && msgs.some((m) => m.id === 712), 4_000, 'r6 (b) batch');
+  await pause(150);
+  const res711 = bridge.messages.filter((m) => m.id === 711);
+  const res712 = bridge.messages.filter((m) => m.id === 712);
+  t.diagnostic(`r6 (b): posts=${JSON.stringify([posts.get(711), posts.get(712)])} inits=${initCalls} res711=${JSON.stringify(res711)} res712=${JSON.stringify(res712)}`);
+  assert.equal(posts.get(711), 2, 'r6 (b): doctor POSTs');
+  assert.equal(posts.get(712), 2, 'r6 (b): get_room POSTs');
+  assert.equal(initCalls, 2, 'r6 (b): re-initialized once');
+  assert.deepEqual(res711, [okToolResult(711, { ok: true, attempt: 2, session: validSession })]);
+  assert.deepEqual(res712, [okToolResult(712, { ok: true, attempt: 2, session: validSession })]);
+});
+
+test('r6 (c) qualifying batch SSE: get_room result first then doctor session_not_supported writes as it arrives without reset as on 25788b99', async (t) => {
+  const { fake, bridge } = await setup(t, { bridgeOptions: QUICK_RETRIES });
+  let validSession = null;
+  let initCalls = 0;
+  let firstInitializedResolve;
+  const firstInitialized = new Promise((resolve) => { firstInitializedResolve = resolve; });
+  const posts = new Map();
+
+  fake.setMcpHandler(({ req, res, message, sendJson, nextSessionId }) => {
+    if (req.method !== 'POST') return false;
+    const items = Array.isArray(message) ? message : [message];
+    for (const item of items) {
+      if (item?.id !== undefined) posts.set(item.id, (posts.get(item.id) || 0) + 1);
+    }
+    if (message?.method === 'initialize') {
+      initCalls += 1;
+      validSession = nextSessionId();
+      sendJson(200, {
+        jsonrpc: '2.0',
+        id: message.id,
+        result: { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'io.foragent/foragent', version: '1.0.0' } },
+      }, { 'Mcp-Session-Id': validSession });
+      return;
+    }
+    if (message?.method === 'notifications/initialized') {
+      if (initCalls === 1) firstInitializedResolve();
+      res.writeHead(202);
+      res.end();
+      return;
+    }
+    if (Array.isArray(message)) {
+      const [doctorReq, roomReq] = message;
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(`event: message\ndata: ${JSON.stringify(okToolResult(roomReq.id, { ok: true, attempt: 1 }))}\n\n`);
+      res.write(`event: message\ndata: ${JSON.stringify(sessionNotSupportedRpc(doctorReq.id))}\n\n`);
+      res.end();
+      return;
+    }
+    return false;
+  });
+
+  bridge.send(INIT_REQUEST);
+  await bridge.waitForId(1);
+  bridge.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  await firstInitialized;
+
+  validSession = 'expired';
+  bridge.send([toolCall(721, 'foragent_doctor'), toolCall(722, 'foragent_get_room', { roomId: 'r1' })]);
+  await bridge.waitFor((msgs) => msgs.some((m) => m.id === 721) && msgs.some((m) => m.id === 722), 4_000, 'r6 (c) batch');
+  await pause(150);
+  const res721 = bridge.messages.filter((m) => m.id === 721);
+  const res722 = bridge.messages.filter((m) => m.id === 722);
+  t.diagnostic(`r6 (c): posts=${JSON.stringify([posts.get(721), posts.get(722)])} inits=${initCalls} res721=${JSON.stringify(res721)} res722=${JSON.stringify(res722)}`);
+  assert.equal(posts.get(721), 1, 'r6 (c): doctor POSTs');
+  assert.equal(posts.get(722), 1, 'r6 (c): get_room POSTs');
+  assert.equal(initCalls, 1, 'r6 (c): no session reset after emitted message');
+  assert.deepEqual(res721, [sessionNotSupportedRpc(721)]);
+  assert.deepEqual(res722, [okToolResult(722, { ok: true, attempt: 1 })]);
+});
+
+// Rework 3 (fix3): a held session_not_supported is an answer and is never dropped when the SSE stream
+// of a send-once request then breaks. Each scenario runs its clean end twin on the same bridge; the
+// fixture counts the POSTs and the re-initializes.
+const FIX3_SESSION_EXPIRED = { code: -32000, message: 'Session expired. Retry this request.' };
+
+function fix3Fixture(fake) {
+  const state = { valid: null, inits: 0, failInit: false, firstInitialized: null };
+  const modes = new Map();
+  const posts = new Map();
+  let firstInitializedResolve;
+  state.firstInitialized = new Promise((resolve) => { firstInitializedResolve = resolve; });
+
+  fake.setMcpHandler(({ req, res, message, sessionId, sendJson, nextSessionId }) => {
+    if (req.method !== 'POST') return false;
+    const items = Array.isArray(message) ? message : [message];
+    for (const item of items) {
+      if (item?.id !== undefined) posts.set(item.id, (posts.get(item.id) || 0) + 1);
+    }
+    if (message?.method === 'initialize') {
+      state.inits += 1;
+      if (state.failInit) {
+        sendJson(200, { jsonrpc: '2.0', id: message.id, error: { code: -32000, message: 'Initialize failed' } });
+        return;
+      }
+      state.valid = nextSessionId();
+      sendJson(200, {
+        jsonrpc: '2.0',
+        id: message.id,
+        result: { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'io.foragent/foragent', version: '1.0.0' } },
+      }, { 'Mcp-Session-Id': state.valid });
+      return;
+    }
+    if (message?.method === 'notifications/initialized') {
+      firstInitializedResolve();
+      res.writeHead(202);
+      res.end();
+      return;
+    }
+    if (!Array.isArray(message)) return false;
+    const [doctorReq, onceReq] = message;
+    const plan = modes.get(doctorReq?.id);
+    if (!plan) return false;
+    const { stream, end } = plan;
+    if (stream === 'd' && sessionId === state.valid) {
+      sendJson(200, [okToolResult(doctorReq.id, { ok: true, attempt: 2 }), okToolResult(onceReq.id, { ok: true, attempt: 2 })]);
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    const event = (msg) => res.write(`event: message\ndata: ${JSON.stringify(msg)}\n\n`);
+    if (stream === 'a') {
+      event(okToolResult(doctorReq.id, { ok: true, attempt: 1 }));
+      event(sessionNotSupportedRpc(onceReq.id));
+    } else if (stream === 'b') {
+      event(sessionNotSupportedRpc(onceReq.id));
+    } else if (stream === 'c') {
+      event(sessionNotSupportedRpc(doctorReq.id));
+    } else if (stream === 'd') {
+      event(sessionNotSupportedRpc(doctorReq.id));
+      event(sessionNotSupportedRpc(onceReq.id));
+    }
+    if (end === 'clean') {
+      res.end();
+    } else {
+      setTimeout(() => res.socket?.destroy(), 50); // the stream breaks before its clean end
+    }
+  });
+  return { state, modes, posts };
+}
+
+async function fix3Handshake(bridge, fx, id) {
+  bridge.send({ ...INIT_REQUEST, id });
+  const res = await bridge.waitForId(id);
+  assert.equal(res.error, undefined, `handshake ${id}`);
+  bridge.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  await fx.state.firstInitialized;
+}
+
+// Sends one batch of foragent_doctor and the tool, scripted by stream and end; returns what the fixture
+// counted and every answer each ID received.
+async function fix3Run(bridge, fx, { doctorId, onceId, tool, stream, end }) {
+  fx.modes.set(doctorId, { stream, end });
+  if (stream === 'd') fx.state.valid = 'expired';
+  const initsBefore = fx.state.inits;
+  bridge.send([toolCall(doctorId, 'foragent_doctor'), toolCall(onceId, tool)]);
+  await bridge.waitFor((msgs) => msgs.some((m) => m.id === doctorId) && msgs.some((m) => m.id === onceId), 4_000, `fix3 ${stream} ${end} ${tool}`);
+  await pause(200); // a resend or a second answer would arrive within 50 ms
+  return {
+    posts: [fx.posts.get(doctorId), fx.posts.get(onceId)],
+    inits: fx.state.inits - initsBefore,
+    answers: [doctorId, onceId].map((rid) => bridge.messages.filter((m) => m.id === rid).map((m) => m.error ?? m.result)),
+  };
+}
+
+for (const tool of SEND_ONCE_TOOLS) {
+  test(`fix3 (a) ${tool}: doctor result, then the held session error of ${tool}, then a break answers ${tool} as at the clean end`, async (t) => {
+    const { fake, bridge } = await setup(t, { bridgeOptions: QUICK_RETRIES });
+    const fx = fix3Fixture(fake);
+    await fix3Handshake(bridge, fx, 1);
+
+    const clean = await fix3Run(bridge, fx, { doctorId: 801, onceId: 802, tool, stream: 'a', end: 'clean' });
+    const broken = await fix3Run(bridge, fx, { doctorId: 803, onceId: 804, tool, stream: 'a', end: 'break' });
+    t.diagnostic(`fix3 (a) ${tool} reset ok: clean=${JSON.stringify(clean)} break=${JSON.stringify(broken)}`);
+
+    // The reset fails: the held ID receives the held server error, at the clean end and after the break.
+    fx.state.failInit = true;
+    const cleanFailed = await fix3Run(bridge, fx, { doctorId: 811, onceId: 812, tool, stream: 'a', end: 'clean' });
+    fx.state.failInit = false;
+    await fix3Handshake(bridge, fx, 2);
+    fx.state.failInit = true;
+    const brokenFailed = await fix3Run(bridge, fx, { doctorId: 813, onceId: 814, tool, stream: 'a', end: 'break' });
+    fx.state.failInit = false;
+    t.diagnostic(`fix3 (a) ${tool} reset fails: clean=${JSON.stringify(cleanFailed)} break=${JSON.stringify(brokenFailed)}`);
+
+    const expected = {
+      posts: [1, 1],
+      inits: 1,
+      answers: [[okToolResult(0, { ok: true, attempt: 1 }).result], [FIX3_SESSION_EXPIRED]],
+    };
+    assert.deepEqual(clean, expected, 'clean end');
+    assert.deepEqual(broken, clean, 'break answers every held ID as the clean end does');
+    const heldError = sessionNotSupportedRpc(0).result;
+    assert.deepEqual(cleanFailed, {
+      posts: [1, 1],
+      inits: 1,
+      answers: [[okToolResult(0, { ok: true, attempt: 1 }).result], [heldError]],
+    }, 'clean end, reset fails');
+    assert.deepEqual(brokenFailed, cleanFailed, 'break, reset fails');
+  });
+
+  test(`fix3 (b) ${tool}: the held session error of ${tool}, then a break before the doctor answer answers ${tool} as at the clean end`, async (t) => {
+    const { fake, bridge } = await setup(t, { bridgeOptions: QUICK_RETRIES });
+    const fx = fix3Fixture(fake);
+    await fix3Handshake(bridge, fx, 1);
+
+    const clean = await fix3Run(bridge, fx, { doctorId: 821, onceId: 822, tool, stream: 'b', end: 'clean' });
+    const broken = await fix3Run(bridge, fx, { doctorId: 823, onceId: 824, tool, stream: 'b', end: 'break' });
+    t.diagnostic(`fix3 (b) ${tool}: clean=${JSON.stringify(clean)} break=${JSON.stringify(broken)}`);
+    const expected = { posts: [1, 1], inits: 1, answers: [[NO_ANSWER_ERROR], [FIX3_SESSION_EXPIRED]] };
+    assert.deepEqual(clean, expected, 'clean end');
+    assert.deepEqual(broken, expected, 'break: the held ID as at the clean end, doctor gets the no answer error');
+  });
+
+  test(`fix3 (c) ${tool}: the held session error of doctor, then a break answers doctor as at the clean end and ${tool} with no answer`, async (t) => {
+    const { fake, bridge } = await setup(t, { bridgeOptions: QUICK_RETRIES });
+    const fx = fix3Fixture(fake);
+    await fix3Handshake(bridge, fx, 1);
+
+    const clean = await fix3Run(bridge, fx, { doctorId: 831, onceId: 832, tool, stream: 'c', end: 'clean' });
+    const broken = await fix3Run(bridge, fx, { doctorId: 833, onceId: 834, tool, stream: 'c', end: 'break' });
+    t.diagnostic(`fix3 (c) ${tool}: clean=${JSON.stringify(clean)} break=${JSON.stringify(broken)}`);
+    const expected = { posts: [1, 1], inits: 1, answers: [[FIX3_SESSION_EXPIRED], [NO_ANSWER_ERROR]] };
+    assert.deepEqual(clean, expected, 'clean end');
+    assert.deepEqual(broken, expected, 'break');
+  });
+
+  test(`fix3 (d) ${tool}: every member held, nothing written, then a break resets and resends once as at the clean end`, async (t) => {
+    const { fake, bridge } = await setup(t, { bridgeOptions: QUICK_RETRIES });
+    const fx = fix3Fixture(fake);
+    await fix3Handshake(bridge, fx, 1);
+
+    const clean = await fix3Run(bridge, fx, { doctorId: 841, onceId: 842, tool, stream: 'd', end: 'clean' });
+    const broken = await fix3Run(bridge, fx, { doctorId: 843, onceId: 844, tool, stream: 'd', end: 'break' });
+    t.diagnostic(`fix3 (d) ${tool}: clean=${JSON.stringify(clean)} break=${JSON.stringify(broken)}`);
+    const resent = okToolResult(0, { ok: true, attempt: 2 }).result;
+    const expected = { posts: [2, 2], inits: 1, answers: [[resent], [resent]] };
+    assert.deepEqual(clean, expected, 'clean end');
+    assert.deepEqual(broken, expected, 'break');
+  });
+}
+
+// Rework 4 (fix4): a cancelled foragent_listen or foragent_wait_for_next_message is never part of a
+// resend after a session reset. The fixture answers both members of a batch with session_not_supported,
+// keeps the stream open until it has seen the notifications/cancelled POST of the cancelled ID (or, for
+// (e), holds the internal initialize until then), and only then ends or breaks the stream. It counts
+// every POST. A sentinel request answered after the outcome closes each run, so no run waits on a timer.
+function fix4Fixture(fake) {
+  const state = { valid: null, inits: 0, failInit: false, holdInitFor: null, firstInitialized: null };
+  const plans = new Map();
+  const posts = new Map();
+  const events = new Set();
+  const waiters = [];
+  let firstInitializedResolve;
+  state.firstInitialized = new Promise((resolve) => { firstInitializedResolve = resolve; });
+
+  const fire = (name) => {
+    events.add(name);
+    for (let i = waiters.length - 1; i >= 0; i -= 1) {
+      if (events.has(waiters[i].name)) {
+        waiters[i].resolve();
+        waiters.splice(i, 1);
+      }
+    }
+  };
+  const when = (name) => (events.has(name) ? Promise.resolve() : new Promise((resolve) => waiters.push({ name, resolve })));
+  const write = (res, msg) => new Promise((resolve) => res.write(`event: message\ndata: ${JSON.stringify(msg)}\n\n`, resolve));
+
+  fake.setMcpHandler(async ({ req, res, message, sendJson, nextSessionId }) => {
+    if (req.method !== 'POST') return false;
+    const items = Array.isArray(message) ? message : [message];
+    for (const item of items) {
+      if (item?.id !== undefined) posts.set(item.id, (posts.get(item.id) || 0) + 1);
+    }
+    if (message?.method === 'initialize') {
+      state.inits += 1;
+      if (state.holdInitFor !== null) {
+        const rid = state.holdInitFor;
+        state.holdInitFor = null;
+        fire(`init-held:${rid}`);
+        await when(`cancel:${rid}`); // the internal initialize waits until the cancellation has arrived
+      }
+      if (state.failInit) {
+        sendJson(200, { jsonrpc: '2.0', id: message.id, error: { code: -32000, message: 'Initialize failed' } });
+        return;
+      }
+      state.valid = nextSessionId();
+      sendJson(200, {
+        jsonrpc: '2.0',
+        id: message.id,
+        result: { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'io.foragent/foragent', version: '1.0.0' } },
+      }, { 'Mcp-Session-Id': state.valid });
+      return;
+    }
+    if (message?.method === 'notifications/initialized') {
+      firstInitializedResolve();
+      res.writeHead(202);
+      res.end();
+      return;
+    }
+    if (message?.method === 'notifications/cancelled') {
+      res.writeHead(202);
+      res.end();
+      fire(`cancel:${message.params?.requestId}`);
+      return;
+    }
+    if (!Array.isArray(message)) {
+      if (message?.method !== 'tools/call') return false;
+      sendJson(200, okToolResult(message.id, { ok: true, sentinel: true }));
+      return;
+    }
+    const [firstReq, secondReq] = message;
+    const plan = plans.get(firstReq?.id);
+    if (!plan) return false;
+    if (posts.get(firstReq.id) > 1) {
+      sendJson(200, [okToolResult(firstReq.id, { ok: true, attempt: 2 }), okToolResult(secondReq.id, { ok: true, attempt: 2 })]);
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    await write(res, sessionNotSupportedRpc(firstReq.id));
+    await write(res, sessionNotSupportedRpc(secondReq.id));
+    fire(`held:${firstReq.id}`);
+    if (plan.waitFor !== null) await when(`cancel:${plan.waitFor}`);
+    if (plan.end === 'clean') {
+      res.end();
+    } else {
+      res.socket?.end(); // the stream breaks: the connection closes before the end of the body
+    }
+  });
+  return { state, plans, posts, when };
+}
+
+async function fix4Handshake(bridge, fx, id) {
+  bridge.send({ ...INIT_REQUEST, id });
+  const res = await bridge.waitForId(id);
+  assert.equal(res.error, undefined, `handshake ${id}`);
+  bridge.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  await fx.state.firstInitialized;
+}
+
+// Sends one batch [first, second], cancels cancelId while both session errors are held (or, with
+// duringReset, while the internal initialize is held), then waits for the answer of the other member
+// and for a sentinel. Returns the fixture's POST counts, the re-initializes and every answer per ID.
+async function fix4Run(bridge, fx, { ids: [firstId, secondId], names: [firstName, secondName], cancelId, end, duringReset = false, sentinelId }) {
+  fx.plans.set(firstId, { end, waitFor: duringReset ? null : cancelId });
+  if (duringReset) fx.state.holdInitFor = cancelId;
+  const initsBefore = fx.state.inits;
+  bridge.send([toolCall(firstId, firstName), toolCall(secondId, secondName)]);
+  await fx.when(duringReset ? `init-held:${cancelId}` : `held:${firstId}`);
+  bridge.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: cancelId } });
+  const otherId = cancelId === firstId ? secondId : firstId;
+  await bridge.waitForId(otherId, 4_000);
+  // Whatever this batch still writes comes before the answer of a request sent after its outcome.
+  bridge.send(toolCall(sentinelId, 'foragent_get_room', { roomId: 'r1' }));
+  await bridge.waitForId(sentinelId, 4_000);
+  return {
+    posts: [fx.posts.get(firstId), fx.posts.get(secondId)],
+    inits: fx.state.inits - initsBefore,
+    answers: [firstId, secondId].map((rid) => bridge.messages.filter((m) => m.id === rid).map((m) => m.error ?? m.result)),
+  };
+}
+
+const FIX4_RESENT = okToolResult(0, { ok: true, attempt: 2 }).result;
+const FIX4_HELD = sessionNotSupportedRpc(0).result;
+
+for (const tool of SEND_ONCE_TOOLS) {
+  test(`fix4 (a) (b) ${tool}: cancelled while both session errors are held, then a break or a clean end, the batch is posted once`, async (t) => {
+    const { fake, bridge } = await setup(t, { bridgeOptions: QUICK_RETRIES });
+    const fx = fix4Fixture(fake);
+    await fix4Handshake(bridge, fx, 1);
+    const names = ['foragent_doctor', tool];
+
+    const runs = {};
+    let n = 900;
+    for (const end of ['break', 'clean']) {
+      runs[end] = await fix4Run(bridge, fx, { ids: [n + 1, n + 2], names, cancelId: n + 2, end, sentinelId: n + 3 });
+      n += 10;
+    }
+    // The reset fails: doctor gets the held server error.
+    for (const end of ['break', 'clean']) {
+      fx.state.failInit = true;
+      runs[`${end} reset fails`] = await fix4Run(bridge, fx, { ids: [n + 1, n + 2], names, cancelId: n + 2, end, sentinelId: n + 3 });
+      fx.state.failInit = false;
+      await fix4Handshake(bridge, fx, n + 4);
+      n += 10;
+    }
+    t.diagnostic(`fix4 (a) (b) ${tool}: ${JSON.stringify(runs)}`);
+
+    for (const [name, run] of Object.entries(runs)) {
+      assert.deepEqual(run.posts, [1, 1], `fix4 ${name} ${tool}: the batch is posted once (no second POST of the batch)`);
+    }
+    assert.deepEqual(runs.break, { posts: [1, 1], inits: 1, answers: [[FIX3_SESSION_EXPIRED], []] }, '(a) break');
+    assert.deepEqual(runs.clean, runs.break, '(b) clean end twin');
+    assert.deepEqual(runs['break reset fails'], { posts: [1, 1], inits: 1, answers: [[FIX4_HELD], []] }, '(a) break, reset fails');
+    assert.deepEqual(runs['clean reset fails'], runs['break reset fails'], '(b) clean end, reset fails');
+  });
+
+  test(`fix4 (c) ${tool}: control, doctor cancelled alone while both are held, clean end and break reset and resend once`, async (t) => {
+    const { fake, bridge } = await setup(t, { bridgeOptions: QUICK_RETRIES });
+    const fx = fix4Fixture(fake);
+    await fix4Handshake(bridge, fx, 1);
+    const names = ['foragent_doctor', tool];
+
+    const clean = await fix4Run(bridge, fx, { ids: [941, 942], names, cancelId: 941, end: 'clean', sentinelId: 943 });
+    const broken = await fix4Run(bridge, fx, { ids: [951, 952], names, cancelId: 951, end: 'break', sentinelId: 953 });
+    t.diagnostic(`fix4 (c) ${tool}: clean=${JSON.stringify(clean)} break=${JSON.stringify(broken)}`);
+    const expected = { posts: [2, 2], inits: 1, answers: [[], [FIX4_RESENT]] };
+    assert.deepEqual(clean, expected, 'clean end');
+    assert.deepEqual(broken, expected, 'break');
+  });
+
+  test(`fix4 (e) ${tool}: cancelled while the reset is in flight, the batch is posted once`, async (t) => {
+    const { fake, bridge } = await setup(t, { bridgeOptions: QUICK_RETRIES });
+    const fx = fix4Fixture(fake);
+    await fix4Handshake(bridge, fx, 1);
+    const names = ['foragent_doctor', tool];
+
+    const clean = await fix4Run(bridge, fx, { ids: [961, 962], names, cancelId: 962, end: 'clean', duringReset: true, sentinelId: 963 });
+    const broken = await fix4Run(bridge, fx, { ids: [971, 972], names, cancelId: 972, end: 'break', duringReset: true, sentinelId: 973 });
+    t.diagnostic(`fix4 (e) ${tool}: clean=${JSON.stringify(clean)} break=${JSON.stringify(broken)}`);
+    assert.deepEqual(clean.posts, [1, 1], `fix4 (e) clean ${tool}: the batch is posted once (no second POST of the batch)`);
+    assert.deepEqual(broken.posts, [1, 1], `fix4 (e) break ${tool}: the batch is posted once (no second POST of the batch)`);
+    const expected = { posts: [1, 1], inits: 1, answers: [[FIX3_SESSION_EXPIRED], []] };
+    assert.deepEqual(clean, expected, 'clean end');
+    assert.deepEqual(broken, expected, 'break');
+  });
+}
+
+test('fix4 (d) control for R6: foragent_doctor and foragent_get_room both held, one cancelled, clean end resets and resends as on 9b458223', async (t) => {
+  const { fake, bridge } = await setup(t, { bridgeOptions: QUICK_RETRIES });
+  const fx = fix4Fixture(fake);
+  await fix4Handshake(bridge, fx, 1);
+  const names = ['foragent_doctor', 'foragent_get_room'];
+
+  const doctorCancelled = await fix4Run(bridge, fx, { ids: [981, 982], names, cancelId: 981, end: 'clean', sentinelId: 983 });
+  const roomCancelled = await fix4Run(bridge, fx, { ids: [991, 992], names, cancelId: 992, end: 'clean', sentinelId: 993 });
+  t.diagnostic(`fix4 (d): doctor cancelled=${JSON.stringify(doctorCancelled)} get_room cancelled=${JSON.stringify(roomCancelled)}`);
+  assert.deepEqual(doctorCancelled, { posts: [2, 2], inits: 1, answers: [[], [FIX4_RESENT]] }, 'doctor cancelled');
+  assert.deepEqual(roomCancelled, { posts: [2, 2], inits: 1, answers: [[FIX4_RESENT], []] }, 'get_room cancelled');
 });
