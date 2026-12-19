@@ -146,9 +146,11 @@ export function parseRetryAfterMs(
 }
 
 // The bridge and `foragent login` share this, so both use the same saved sign-in.
-function createBridgeOAuthClient({ mcpUrl, storePath } = {}) {
+function createBridgeOAuthClient({ mcpUrl, storePath, httpTimeoutMs } = {}) {
   const targetUrl = mcpUrl || process.env.FORAGENT_MCP_URL || 'https://foragent.io/mcp';
-  return { targetUrl, oauth: new ForAgentOAuthClient(targetUrl, { storePath, log }) };
+  const opts = { storePath, log };
+  if (httpTimeoutMs !== undefined) opts.httpTimeoutMs = httpTimeoutMs;
+  return { targetUrl, oauth: new ForAgentOAuthClient(targetUrl, opts) };
 }
 
 function buildMcpHeaders(token, { sessionId = null, protocolVersion = null } = {}) {
@@ -186,8 +188,8 @@ async function deleteMcpSession(targetUrl, token, sessionId, deleteMs = DEFAULT_
 }
 
 // Runs the bridge's start-up sign-in and confirms the server accepts it with one MCP initialize.
-export async function signIn({ mcpUrl, storePath, timeouts = DEFAULT_TIMEOUTS_MS } = {}) {
-  const { targetUrl, oauth } = createBridgeOAuthClient({ mcpUrl, storePath });
+export async function signIn({ mcpUrl, storePath, timeouts = DEFAULT_TIMEOUTS_MS, httpTimeoutMs } = {}) {
+  const { targetUrl, oauth } = createBridgeOAuthClient({ mcpUrl, storePath, httpTimeoutMs });
   const op = createOperation([LOGIN_INITIALIZE_REQUEST.id]);
   const timeoutMs = timeoutMsFor(LOGIN_INITIALIZE_REQUEST, timeouts);
   const deleteMs = timeouts?.deleteMs ?? DEFAULT_TIMEOUTS_MS.deleteMs;
@@ -371,11 +373,16 @@ function createOperation(requestIds, sendOnceIds = []) {
   const abortListeners = new Set();
   let aborted = false;
   let shutdown = false;
+  let awaitingAuth = false;
 
   return {
     requestIds,
     hasRequestId: (id) => requestIdSet.has(id),
     isShutdown: () => shutdown,
+    isAwaitingAuth: () => awaitingAuth,
+    setAwaitingAuth(value) {
+      awaitingAuth = Boolean(value);
+    },
     isRequestCancelled: (id) => shutdown || cancelledIds.has(id),
     isRequestAnswered: (id) => answeredIds.has(id),
     isAllCancelled: () => shutdown || (requestIds.length > 0 && requestIds.every((id) => cancelledIds.has(id))),
@@ -430,6 +437,7 @@ function waitWithCancel(ms, op) {
 }
 
 function awaitOrAbort(promise, op) {
+  promise?.catch?.(() => {});
   if (op.isAllCancelled()) return Promise.resolve({ aborted: true });
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -556,12 +564,13 @@ export async function runStdioBridge({
   mcpUrl,
   storePath,
   timeouts = DEFAULT_TIMEOUTS_MS,
+  httpTimeoutMs,
   transientBackoffMs = TRANSIENT_BACKOFF_MS,
   retryJitterMs = RETRY_AFTER_JITTER_MS,
   transientJitterMs = TRANSIENT_JITTER_MS,
   random = Math.random,
 } = {}) {
-  const { targetUrl, oauth } = createBridgeOAuthClient({ mcpUrl, storePath });
+  const { targetUrl, oauth } = createBridgeOAuthClient({ mcpUrl, storePath, httpTimeoutMs });
 
   let sessionId = null;
   let protocolVersion = null;
@@ -726,11 +735,49 @@ export async function runStdioBridge({
     let rateLimitRetries = 0;
     let transientRetries = 0;
     let sessionResetDone = false;
+    let pendingReplay = null;
+
+    function emitPendingReplayCancel(pending) {
+      if (pending.kind === 'session-reset') {
+        if (!suppressOutput) {
+          emitErrorForRequests(op, -32000, 'Session expired. Retry this request.', undefined, pending.onlyIds);
+        }
+        return;
+      }
+      if (suppressOutput) throw new Error(`Remote MCP HTTP ${pending.status}`);
+      emitNonOkError(op, pending.status, pending.contentType, pending.text);
+    }
+
+    async function awaitAccessToken(options) {
+      op.setAwaitingAuth(true);
+      try {
+        return await awaitOrAbort(oauth.ensureAccessToken(options), op);
+      } finally {
+        op.setAwaitingAuth(false);
+      }
+    }
 
     while (true) {
       if (op.isAllCancelled()) return;
-      const token = await oauth.ensureAccessToken();
-      if (op.isAllCancelled()) return;
+      let tokenOutcome;
+      try {
+        tokenOutcome = await awaitAccessToken();
+      } catch (authErr) {
+        if (op.isAllCancelled()) return;
+        if (pendingReplay && op.isSendOnceCancelled()) {
+          emitPendingReplayCancel(pendingReplay);
+          return;
+        }
+        throw authErr;
+      }
+      if (tokenOutcome.aborted || op.isAllCancelled()) return;
+      const token = tokenOutcome.value;
+
+      if (pendingReplay && op.isSendOnceCancelled()) {
+        emitPendingReplayCancel(pendingReplay);
+        return;
+      }
+      pendingReplay = null;
 
       const sentSessionId = (!skipSessionHeader && !isInit && sessionId) ? sessionId : null;
       const headers = buildMcpHeaders(token, {
@@ -830,15 +877,35 @@ export async function runStdioBridge({
         if (response.status === 401 && !authRefreshed) {
           authRefreshed = true;
           const wwwAuth = response.headers.get('www-authenticate');
-          await readBodyOrEmpty();
+          const contentType = (response.headers.get('content-type') || '').toLowerCase();
+          const text = await readBodyOrEmpty();
           attempt.cleanup();
+          if (op.isAllCancelled()) return;
+          if (op.isSendOnceCancelled()) {
+            if (suppressOutput) throw new Error(`Remote MCP HTTP ${response.status}`);
+            emitNonOkError(op, response.status, contentType, text);
+            return;
+          }
           try {
-            await oauth.ensureAccessToken({ forceRefresh: true, wwwAuthenticate: wwwAuth });
+            const refreshOutcome = await awaitAccessToken({ forceRefresh: true, wwwAuthenticate: wwwAuth });
+            if (refreshOutcome.aborted || op.isAllCancelled()) return;
           } catch (authErr) {
+            if (op.isAllCancelled()) return;
+            if (op.isSendOnceCancelled()) {
+              if (suppressOutput) throw new Error(`Remote MCP HTTP ${response.status}`);
+              emitNonOkError(op, response.status, contentType, text);
+              return;
+            }
             // A declined or failed sign-in is the answer, not a network blip: never retry it (a retry would open a second browser).
             if (authErr && typeof authErr === 'object') authErr.bridgeNoRetry = true;
             throw authErr;
           }
+          if (op.isSendOnceCancelled()) {
+            if (suppressOutput) throw new Error(`Remote MCP HTTP ${response.status}`);
+            emitNonOkError(op, response.status, contentType, text);
+            return;
+          }
+          pendingReplay = { kind: 'non-ok', status: response.status, contentType, text };
           continue;
         }
 
@@ -848,10 +915,23 @@ export async function runStdioBridge({
             random,
             jitterCapMs: retryJitterMs,
           });
-          await readBodyOrEmpty();
+          const contentType = (response.headers.get('content-type') || '').toLowerCase();
+          const text = await readBodyOrEmpty();
           attempt.cleanup();
+          if (op.isAllCancelled()) return;
+          if (op.isSendOnceCancelled()) {
+            if (suppressOutput) throw new Error(`Remote MCP HTTP ${response.status}`);
+            emitNonOkError(op, response.status, contentType, text);
+            return;
+          }
           const ok = await waitWithCancel(delayMs, op);
           if (!ok) return;
+          if (op.isSendOnceCancelled()) {
+            if (suppressOutput) throw new Error(`Remote MCP HTTP ${response.status}`);
+            emitNonOkError(op, response.status, contentType, text);
+            return;
+          }
+          pendingReplay = { kind: 'non-ok', status: response.status, contentType, text };
           continue;
         }
 
@@ -869,7 +949,10 @@ export async function runStdioBridge({
           const text = await readBodyOrEmpty();
           attempt.cleanup();
           const outcome = await handleLostSession(sentSessionId, op, resendAfterReset, suppressOutput);
-          if (outcome === 'retry') continue;
+          if (outcome === 'retry') {
+            pendingReplay = { kind: 'session-reset', onlyIds: null };
+            continue;
+          }
           if (outcome === 'done') return;
           if (suppressOutput) throw new Error(`Remote MCP HTTP ${response.status}`);
           emitNonOkError(op, response.status, (response.headers.get('content-type') || '').toLowerCase(), text);
@@ -933,7 +1016,10 @@ export async function runStdioBridge({
               const partial = emittedAny || !allIdsHeld(op, heldSessionErrors);
               const onlyIds = heldSessionIds(op, heldSessionErrors);
               const outcome = await handleLostSession(sentSessionId, op, resendAfterReset, suppressOutput, { partial, onlyIds });
-              if (outcome === 'retry') continue;
+              if (outcome === 'retry') {
+                pendingReplay = { kind: 'session-reset', onlyIds };
+                continue;
+              }
               if (outcome === 'failed') emit(heldSessionErrors);
               if (streamError) {
                 // Each ID still without an answer gets what the break alone gives it.
@@ -964,7 +1050,10 @@ export async function runStdioBridge({
             sessionResetDone = true;
             attempt.cleanup();
             const outcome = await handleLostSession(sentSessionId, op, resendAfterReset, suppressOutput);
-            if (outcome === 'retry') continue;
+            if (outcome === 'retry') {
+              pendingReplay = { kind: 'session-reset', onlyIds: null };
+              continue;
+            }
             if (outcome === 'done') return;
             if (bufferedSessionError) emit(bufferedSessionError);
           }
@@ -985,7 +1074,10 @@ export async function runStdioBridge({
               const partial = emittedAny || !allIdsHeld(op, held);
               const onlyIds = heldSessionIds(op, held);
               const outcome = await handleLostSession(sentSessionId, op, resendAfterReset, suppressOutput, { partial, onlyIds });
-              if (outcome === 'retry') continue;
+              if (outcome === 'retry') {
+                pendingReplay = { kind: 'session-reset', onlyIds };
+                continue;
+              }
               if (outcome === 'done') return;
               emit(held);
               return;
@@ -995,7 +1087,10 @@ export async function runStdioBridge({
           sessionResetDone = true;
           attempt.cleanup();
           const outcome = await handleLostSession(sentSessionId, op, resendAfterReset, suppressOutput);
-          if (outcome === 'retry') continue;
+          if (outcome === 'retry') {
+            pendingReplay = { kind: 'session-reset', onlyIds: null };
+            continue;
+          }
           if (outcome === 'done') return;
           emit(parsed);
           return;
@@ -1051,12 +1146,27 @@ export async function runStdioBridge({
 
     const cancelledIds = cancelledRequestIdsOf(payload);
     const cancelTargets = [];
+    let abortedWhileAwaitingAuth = 0;
     for (const rid of cancelledIds) {
       const targetOp = activeByRequestId.get(rid);
       if (targetOp) {
         targetOp.markCancelled(rid);
-        cancelTargets.push(targetOp);
+        if (targetOp.isAllCancelled() && targetOp.isAwaitingAuth()) {
+          targetOp.abort(false);
+          abortedWhileAwaitingAuth += 1;
+        } else {
+          cancelTargets.push(targetOp);
+        }
       }
+    }
+
+    const items = Array.isArray(payload) ? payload : [payload];
+    const isCancelOnly = cancelledIds.length > 0
+      && requestIds.length === 0
+      && !initReq
+      && items.every((item) => item?.method === 'notifications/cancelled');
+    if (isCancelOnly && abortedWhileAwaitingAuth === cancelledIds.length && cancelTargets.length === 0) {
+      return;
     }
 
     inflightOps.add(op);

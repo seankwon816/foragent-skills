@@ -6,7 +6,54 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
 const DEFAULT_TIMEOUT_MS = 180_000;
+export const DEFAULT_HTTP_TIMEOUT_MS = 15_000;
 const EXPIRY_BUFFER_MS = 60_000;
+
+function resolveHttpTimeoutMs(httpTimeoutMs) {
+  return typeof httpTimeoutMs === 'number' && Number.isFinite(httpTimeoutMs) && httpTimeoutMs > 0
+    ? httpTimeoutMs
+    : DEFAULT_HTTP_TIMEOUT_MS;
+}
+
+async function fetchWithTimeout(url, init, httpTimeoutMs = DEFAULT_HTTP_TIMEOUT_MS, label = 'OAuth HTTP request') {
+  const timeoutMs = resolveHttpTimeoutMs(httpTimeoutMs);
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  timer.unref?.();
+  try {
+    const res = await fetch(url, { ...init, signal: controller.signal });
+    return {
+      res,
+      cleanup: () => clearTimeout(timer),
+      isTimedOut: () => timedOut,
+      makeTimeoutError: () => {
+        const timeoutErr = new Error(`${label} timed out after ${timeoutMs}ms`);
+        timeoutErr.oauthTimeout = true;
+        return timeoutErr;
+      },
+    };
+  } catch (err) {
+    clearTimeout(timer);
+    if (timedOut) {
+      const timeoutErr = new Error(`${label} timed out after ${timeoutMs}ms`);
+      timeoutErr.oauthTimeout = true;
+      throw timeoutErr;
+    }
+    throw err;
+  }
+}
+
+function isPermanentRefreshFailure(err) {
+  return (
+    (err?.status === 400 || err?.status === 401)
+    && err?.oauthError !== 'temporarily_unavailable'
+    && err?.oauthError !== 'server_error'
+  );
+}
 
 export function getAuthStorePath() {
   if (process.env.FORAGENT_AUTH_FILE) return process.env.FORAGENT_AUTH_FILE;
@@ -66,24 +113,54 @@ export function parseResourceMetadataUrl(wwwAuthenticate, mcpUrl) {
   return `${u.origin}/.well-known/oauth-protected-resource${suffix}${u.search}`;
 }
 
-export async function discoverOAuthMetadata(mcpUrl, wwwAuthenticate = null) {
+export async function discoverOAuthMetadata(mcpUrl, wwwAuthenticate = null, { httpTimeoutMs = DEFAULT_HTTP_TIMEOUT_MS } = {}) {
   const resourceMetadataUrl = parseResourceMetadataUrl(wwwAuthenticate, mcpUrl);
-  const prRes = await fetch(resourceMetadataUrl, { headers: { Accept: 'application/json' } });
-  if (!prRes.ok) {
-    throw new Error(`Failed to fetch OAuth protected resource metadata (${prRes.status})`);
+  const prAttempt = await fetchWithTimeout(
+    resourceMetadataUrl,
+    { headers: { Accept: 'application/json' } },
+    httpTimeoutMs,
+    'OAuth protected resource metadata request',
+  );
+  let prMeta;
+  try {
+    const { res: prRes } = prAttempt;
+    if (!prRes.ok) {
+      await prRes.body?.cancel().catch(() => {});
+      throw new Error(`Failed to fetch OAuth protected resource metadata (${prRes.status})`);
+    }
+    prMeta = await prRes.json();
+  } catch (err) {
+    if (prAttempt.isTimedOut()) throw prAttempt.makeTimeoutError();
+    throw err;
+  } finally {
+    prAttempt.cleanup();
   }
-  const prMeta = await prRes.json();
   const issuer = prMeta.authorization_servers?.[0];
   if (!issuer) {
     throw new Error('OAuth protected resource metadata did not include an authorization server.');
   }
   const issuerOrigin = new URL(issuer).origin;
   const asMetaUrl = `${issuerOrigin}/.well-known/oauth-authorization-server`;
-  const asRes = await fetch(asMetaUrl, { headers: { Accept: 'application/json' } });
-  if (!asRes.ok) {
-    throw new Error(`Failed to fetch OAuth authorization server metadata (${asRes.status})`);
+  const asAttempt = await fetchWithTimeout(
+    asMetaUrl,
+    { headers: { Accept: 'application/json' } },
+    httpTimeoutMs,
+    'OAuth authorization server metadata request',
+  );
+  let asMeta;
+  try {
+    const { res: asRes } = asAttempt;
+    if (!asRes.ok) {
+      await asRes.body?.cancel().catch(() => {});
+      throw new Error(`Failed to fetch OAuth authorization server metadata (${asRes.status})`);
+    }
+    asMeta = await asRes.json();
+  } catch (err) {
+    if (asAttempt.isTimedOut()) throw asAttempt.makeTimeoutError();
+    throw err;
+  } finally {
+    asAttempt.cleanup();
   }
-  const asMeta = await asRes.json();
   return {
     resource: prMeta.resource || mcpUrl,
     scopesSupported: Array.isArray(prMeta.scopes_supported) ? prMeta.scopes_supported : (asMeta.scopes_supported ?? []),
@@ -218,50 +295,94 @@ function startCallbackServer(expectedState, timeoutMs = DEFAULT_TIMEOUT_MS) {
   });
 }
 
-async function registerPublicClient(registrationEndpoint, redirectUri, scope) {
-  const res = await fetch(registrationEndpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify({
-      client_name: 'ForAgent MCP Bridge (npm)',
-      client_uri: 'https://foragent.io',
-      redirect_uris: [redirectUri],
-      grant_types: ['authorization_code', 'refresh_token'],
-      response_types: ['code'],
-      token_endpoint_auth_method: 'none',
-      ...(scope ? { scope } : {}),
-    }),
-  });
-  if (!res.ok) {
-    await res.body?.cancel();
-    throw new Error(`Dynamic OAuth client registration failed (${res.status})`);
+async function registerPublicClient(registrationEndpoint, redirectUri, scope, httpTimeoutMs = DEFAULT_HTTP_TIMEOUT_MS) {
+  const attempt = await fetchWithTimeout(
+    registrationEndpoint,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        client_name: 'ForAgent MCP Bridge (npm)',
+        client_uri: 'https://foragent.io',
+        redirect_uris: [redirectUri],
+        grant_types: ['authorization_code', 'refresh_token'],
+        response_types: ['code'],
+        token_endpoint_auth_method: 'none',
+        ...(scope ? { scope } : {}),
+      }),
+    },
+    httpTimeoutMs,
+    'Dynamic OAuth client registration request',
+  );
+  try {
+    const { res } = attempt;
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error(`Dynamic OAuth client registration failed (${res.status})`);
+    }
+    const data = await res.json();
+    if (!data.client_id) throw new Error('Dynamic OAuth client registration response omitted client_id.');
+    return data.client_id;
+  } catch (err) {
+    if (attempt.isTimedOut()) throw attempt.makeTimeoutError();
+    throw err;
+  } finally {
+    attempt.cleanup();
   }
-  const data = await res.json();
-  if (!data.client_id) throw new Error('Dynamic OAuth client registration response omitted client_id.');
-  return data.client_id;
 }
 
-async function requestToken(tokenEndpoint, params) {
-  const res = await fetch(tokenEndpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
-    body: new URLSearchParams(params).toString(),
-  });
-  if (!res.ok) {
-    await res.body?.cancel();
-    const err = new Error(`OAuth token request failed (${res.status})`);
-    err.status = res.status;
+async function requestToken(tokenEndpoint, params, httpTimeoutMs = DEFAULT_HTTP_TIMEOUT_MS) {
+  const attempt = await fetchWithTimeout(
+    tokenEndpoint,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+      body: new URLSearchParams(params).toString(),
+    },
+    httpTimeoutMs,
+    'OAuth token request',
+  );
+  try {
+    const { res } = attempt;
+    if (!res.ok) {
+      const text = await res.text();
+      let oauthError = null;
+      if (text) {
+        try {
+          const body = JSON.parse(text);
+          if (typeof body?.error === 'string') oauthError = body.error;
+        } catch {
+          // Non-JSON error body leaves oauthError as null.
+        }
+      }
+      const err = new Error(`OAuth token request failed (${res.status})`);
+      err.status = res.status;
+      err.oauthError = oauthError;
+      throw err;
+    }
+    return await res.json();
+  } catch (err) {
+    if (attempt.isTimedOut()) throw attempt.makeTimeoutError();
     throw err;
+  } finally {
+    attempt.cleanup();
   }
-  return res.json();
 }
 
 export class ForAgentOAuthClient {
-  constructor(mcpUrl, { storePath = getAuthStorePath(), log = (msg) => process.stderr.write(`[foragent] ${msg}\n`) } = {}) {
+  constructor(
+    mcpUrl,
+    {
+      storePath = getAuthStorePath(),
+      log = (msg) => process.stderr.write(`[foragent] ${msg}\n`),
+      httpTimeoutMs = DEFAULT_HTTP_TIMEOUT_MS,
+    } = {},
+  ) {
     this.mcpUrl = mcpUrl;
     this.storeKey = createHash('sha256').update(mcpUrl).digest('hex');
     this.storePath = storePath;
     this.log = log;
+    this.httpTimeoutMs = resolveHttpTimeoutMs(httpTimeoutMs);
     this.authInFlight = null;
     this.metadata = null;
   }
@@ -300,7 +421,7 @@ export class ForAgentOAuthClient {
   }
 
   async #authorize(wwwAuthenticate) {
-    const meta = await discoverOAuthMetadata(this.mcpUrl, wwwAuthenticate);
+    const meta = await discoverOAuthMetadata(this.mcpUrl, wwwAuthenticate, { httpTimeoutMs: this.httpTimeoutMs });
     this.metadata = meta;
     const existing = this.getEntry();
 
@@ -311,7 +432,7 @@ export class ForAgentOAuthClient {
           refresh_token: existing.refreshToken,
           client_id: existing.clientId,
           resource: meta.resource,
-        });
+        }, this.httpTimeoutMs);
         if (refreshed.access_token) {
           const nextEntry = {
             clientId: existing.clientId,
@@ -322,7 +443,11 @@ export class ForAgentOAuthClient {
           this.saveEntry(nextEntry);
           return nextEntry.accessToken;
         }
-      } catch {
+        throw new Error('OAuth token response did not include access_token.');
+      } catch (refreshErr) {
+        if (!isPermanentRefreshFailure(refreshErr)) {
+          throw refreshErr;
+        }
         this.log('Saved session expired; starting browser sign-in.');
       }
     }
@@ -337,7 +462,7 @@ export class ForAgentOAuthClient {
     const callback = await startCallbackServer(state);
 
     try {
-      const clientId = await registerPublicClient(meta.registrationEndpoint, callback.redirectUri, scope);
+      const clientId = await registerPublicClient(meta.registrationEndpoint, callback.redirectUri, scope, this.httpTimeoutMs);
       const authUrl = new URL(meta.authorizationEndpoint);
       authUrl.searchParams.set('response_type', 'code');
       authUrl.searchParams.set('client_id', clientId);
@@ -360,7 +485,7 @@ export class ForAgentOAuthClient {
         client_id: clientId,
         code_verifier: pkce.verifier,
         resource: meta.resource,
-      });
+      }, this.httpTimeoutMs);
       if (!tokenRes.access_token) {
         throw new Error('OAuth token response did not include access_token.');
       }
