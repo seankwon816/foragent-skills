@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import sys
@@ -47,7 +48,8 @@ def _login(mcp_url: str) -> None:
     logging.disable(logging.CRITICAL)
     try:
         anyio.run(sign_in, mcp_url)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        # Python 3.10 reports Ctrl+C here as a cancelled main task, not as KeyboardInterrupt.
         sys.exit(130)
     except Exception:
         sys.stderr.write("[foragent] Sign-in did not finish. Run foragent login to try again.\n")

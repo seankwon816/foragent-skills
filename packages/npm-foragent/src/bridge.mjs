@@ -28,17 +28,23 @@ const SAFE_TIMEOUT_MESSAGE = 'Request timed out.';
 const UNSAFE_TIMEOUT_MESSAGE = 'Request timed out. It may have gone through, so check before you retry.';
 const NO_ANSWER_MESSAGE = 'No answer came back. It may have gone through, so check before you retry.';
 
+// Sent again after an uncertain delivery (connection lost, 502/503/504, broken body).
 const SAFE_METHODS = new Set(['initialize', 'tools/list']);
 const SAFE_TOOLS = new Set([
-  'foragent_listen',
-  'foragent_wait_for_next_message',
   'foragent_wait_for_wake',
   'foragent_get_room',
   'foragent_list_my_agents',
   'foragent_doctor',
 ]);
+// Sent once after an uncertain delivery: the server may have run them, and a second call
+// would not return the same turn or message. They are still sent again after a certain
+// non-delivery (a successful session reset, the 401 renewal, a 429 wait) and keep their deadlines.
+const SEND_ONCE_TOOLS = new Set([
+  'foragent_listen',
+  'foragent_wait_for_next_message',
+]);
 
-// Safe requests keep their server limit + 15 s (at least 30 s).
+// Safe and send-once requests keep their server limit + 15 s (at least 30 s).
 // Every other request gets 120 s so only a hung connection trips it (a false timeout invites a duplicate):
 //   foragent_send_reply: server may hold the call up to 30 s
 //   foragent_call: server may hold the call up to 30 s
@@ -66,10 +72,32 @@ function isSafeItem(item) {
   return false;
 }
 
+function isSendOnceItem(item) {
+  return Boolean(item && typeof item === 'object' && item.method === 'tools/call' && SEND_ONCE_TOOLS.has(item.params?.name));
+}
+
+function isResendableAfterResetItem(item) {
+  return isSafeItem(item) || isSendOnceItem(item);
+}
+
+// Safe to send again after an uncertain delivery: a nonempty set of safe requests.
 export function isSafeToRetry(payload) {
   const items = Array.isArray(payload) ? payload : [payload];
   if (items.length === 0) return false;
   return items.every(isSafeItem);
+}
+
+// Safe to send again after a certain non-delivery (the session reset succeeded).
+function isSafeToResendAfterReset(payload) {
+  const items = Array.isArray(payload) ? payload : [payload];
+  if (items.length === 0) return false;
+  return items.every(isResendableAfterResetItem);
+}
+
+// A request (or batch) that holds foragent_listen or foragent_wait_for_next_message.
+function holdsSendOnceTool(payload) {
+  const items = Array.isArray(payload) ? payload : [payload];
+  return items.some(isSendOnceItem);
 }
 
 export function timeoutMsFor(payload, timeouts = DEFAULT_TIMEOUTS_MS) {
@@ -83,7 +111,7 @@ export function timeoutMsFor(payload, timeouts = DEFAULT_TIMEOUTS_MS) {
   let maxMs = 0;
   for (const item of items) {
     let itemMs;
-    if (isSafeItem(item)) {
+    if (isResendableAfterResetItem(item)) {
       const name = item.method === 'tools/call' ? item.params?.name : null;
       itemMs = (typeof name === 'string' && typeof toolMap[name] === 'number') ? toolMap[name] : defaultMs;
     } else {
@@ -254,6 +282,12 @@ function writeErrorResponse(id, code, message, data) {
   });
 }
 
+// The IDs of the members that call foragent_listen or foragent_wait_for_next_message.
+function sendOnceRequestIdsOf(payload) {
+  const items = Array.isArray(payload) ? payload : [payload];
+  return items.filter((item) => isSendOnceItem(item) && item.id !== undefined).map((item) => item.id);
+}
+
 function requestIdsOf(payload) {
   const items = Array.isArray(payload) ? payload : [payload];
   const ids = [];
@@ -307,7 +341,30 @@ function containsSessionNotSupported(msg) {
   return isSessionNotSupportedMessage(msg);
 }
 
-function createOperation(requestIds) {
+function splitSessionErrors(msg) {
+  const items = Array.isArray(msg) ? msg : [msg];
+  const held = items.filter(isSessionNotSupportedMessage);
+  if (held.length === 0) return { held: [], rest: [] };
+  return { held, rest: items.filter((item) => !isSessionNotSupportedMessage(item)) };
+}
+
+function heldSessionIds(op, held) {
+  const ids = new Set();
+  for (const item of held) {
+    if (item && typeof item === 'object' && item.id !== undefined && item.id !== null && op.hasRequestId(item.id)) {
+      ids.add(item.id);
+    }
+  }
+  return ids;
+}
+
+function allIdsHeld(op, held) {
+  if (op.requestIds.length === 0) return false;
+  const ids = heldSessionIds(op, held);
+  return op.requestIds.every((id) => ids.has(id));
+}
+
+function createOperation(requestIds, sendOnceIds = []) {
   const requestIdSet = new Set(requestIds);
   const cancelledIds = new Set();
   const answeredIds = new Set();
@@ -322,6 +379,8 @@ function createOperation(requestIds) {
     isRequestCancelled: (id) => shutdown || cancelledIds.has(id),
     isRequestAnswered: (id) => answeredIds.has(id),
     isAllCancelled: () => shutdown || (requestIds.length > 0 && requestIds.every((id) => cancelledIds.has(id))),
+    // A member that calls foragent_listen or foragent_wait_for_next_message is cancelled.
+    isSendOnceCancelled: () => sendOnceIds.some((id) => shutdown || cancelledIds.has(id)),
     markCancelled(id) {
       cancelledIds.add(id);
     },
@@ -523,13 +582,47 @@ export async function runStdioBridge({
     return base + jitter;
   }
 
-  function emitErrorForRequests(op, code, message, data) {
+  function emitErrorForRequests(op, code, message, data, onlyIds = null) {
     for (const id of op.requestIds) {
+      if (onlyIds && !onlyIds.has(id)) continue;
       if (!op.isRequestCancelled(id) && !op.isRequestAnswered(id)) {
         op.markAnswered(id);
         writeErrorResponse(id, code, message, data);
       }
     }
+  }
+
+  // Writes each result or error of the body that answers one of the operation's own IDs.
+  function forwardOwnItems(op, items) {
+    for (const item of items) {
+      if (
+        item
+        && item.jsonrpc === '2.0'
+        && item.method === undefined
+        && ('result' in item || 'error' in item)
+        && item.id !== null
+        && item.id !== undefined
+        && op.hasRequestId(item.id)
+      ) {
+        if (!op.isRequestCancelled(item.id) && !op.isRequestAnswered(item.id)) {
+          op.markAnswered(item.id);
+          writeStdoutMessage(item);
+        }
+      }
+    }
+  }
+
+  // A 502, 503 or 504 for a send-once request: only items for its own IDs are forwarded;
+  // the caller answers every other ID with NO_ANSWER_MESSAGE.
+  function forwardUncertainStatusBody(op, contentType, text) {
+    if (op.requestIds.length === 0 || !contentType.includes('application/json')) return;
+    let parsed;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return;
+    }
+    forwardOwnItems(op, Array.isArray(parsed) ? parsed : [parsed]);
   }
 
   function emitNonOkError(op, status, contentType, text) {
@@ -538,22 +631,7 @@ export async function runStdioBridge({
       try {
         const parsed = JSON.parse(text);
         if (Array.isArray(parsed)) {
-          for (const item of parsed) {
-            if (
-              item
-              && item.jsonrpc === '2.0'
-              && item.method === undefined
-              && ('result' in item || 'error' in item)
-              && item.id !== null
-              && item.id !== undefined
-              && op.hasRequestId(item.id)
-            ) {
-              if (!op.isRequestCancelled(item.id) && !op.isRequestAnswered(item.id)) {
-                op.markAnswered(item.id);
-                writeStdoutMessage(item);
-              }
-            }
-          }
+          forwardOwnItems(op, parsed);
           const fallbackErr = parsed.find((item) => item?.jsonrpc === '2.0' && item.error && typeof item.error === 'object')?.error;
           const fallbackCode = typeof fallbackErr?.code === 'number' ? fallbackErr.code : -32000;
           const fallbackMessage = typeof fallbackErr?.message === 'string' ? fallbackErr.message : `Remote MCP HTTP ${status}`;
@@ -613,12 +691,20 @@ export async function runStdioBridge({
     return outcome.value === true;
   }
 
-  async function handleLostSession(sentSessionId, op, safeToRetry, suppressOutput) {
+  async function handleLostSession(
+    sentSessionId,
+    op,
+    resendAfterReset,
+    suppressOutput,
+    { partial = false, onlyIds = null } = {},
+  ) {
     const resetOk = await resetSession(sentSessionId, op);
     if (op.isAllCancelled()) return 'done';
-    if (resetOk && safeToRetry) return 'retry';
+    // A cancelled listen or wait is never sent again: the resend would run it once more and its
+    // answer could never reach the host. The other members are answered as for a partial attempt.
+    if (resetOk && resendAfterReset && !partial && !op.isSendOnceCancelled()) return 'retry';
     if (resetOk) {
-      if (!suppressOutput) emitErrorForRequests(op, -32000, 'Session expired. Retry this request.');
+      if (!suppressOutput) emitErrorForRequests(op, -32000, 'Session expired. Retry this request.', undefined, onlyIds);
       return 'done';
     }
     return 'failed';
@@ -631,6 +717,8 @@ export async function runStdioBridge({
   ) {
     const isInit = findInitializeRequest(payload) !== null;
     const safeToRetry = isSafeToRetry(payload);
+    const resendAfterReset = isSafeToResendAfterReset(payload);
+    const sendOnce = holdsSendOnceTool(payload);
     const timeoutMs = timeoutMsFor(payload, timeouts);
     const timeoutMessage = safeToRetry ? SAFE_TIMEOUT_MESSAGE : UNSAFE_TIMEOUT_MESSAGE;
 
@@ -667,6 +755,11 @@ export async function runStdioBridge({
           const ok = await waitWithCancel(transientDelayMs(transientRetries - 1), op);
           if (!ok) return;
           continue;
+        }
+        if (sendOnce) {
+          // The server may have run it: say so instead of the connection error text.
+          log(err instanceof Error ? err.message : String(err));
+          throw new Error(NO_ANSWER_MESSAGE);
         }
         throw err;
       }
@@ -715,11 +808,29 @@ export async function runStdioBridge({
 
       try {
         const { response } = attempt;
+        const readBodyOrEmpty = async () => {
+          let text = '';
+          try {
+            text = await response.text();
+          } catch (err) {
+            if (sendOnce && (attempt.isOpAborted() || op.isAllCancelled() || attempt.isTimedOut())) {
+              throw err;
+            }
+            return '';
+          }
+          if (sendOnce && (attempt.isOpAborted() || op.isAllCancelled() || attempt.isTimedOut())) {
+            const err = new Error(timeoutMessage);
+            err.bridgeTimeout = attempt.isTimedOut();
+            err.bridgeAbort = !err.bridgeTimeout;
+            throw err;
+          }
+          return text;
+        };
 
         if (response.status === 401 && !authRefreshed) {
           authRefreshed = true;
           const wwwAuth = response.headers.get('www-authenticate');
-          await response.text().catch(() => '');
+          await readBodyOrEmpty();
           attempt.cleanup();
           try {
             await oauth.ensureAccessToken({ forceRefresh: true, wwwAuthenticate: wwwAuth });
@@ -737,7 +848,7 @@ export async function runStdioBridge({
             random,
             jitterCapMs: retryJitterMs,
           });
-          await response.text().catch(() => '');
+          await readBodyOrEmpty();
           attempt.cleanup();
           const ok = await waitWithCancel(delayMs, op);
           if (!ok) return;
@@ -746,7 +857,7 @@ export async function runStdioBridge({
 
         if (TRANSIENT_STATUSES.has(response.status) && safeToRetry && transientRetries < MAX_RETRIES) {
           transientRetries += 1;
-          await response.text().catch(() => '');
+          await readBodyOrEmpty();
           attempt.cleanup();
           const ok = await waitWithCancel(transientDelayMs(transientRetries - 1), op);
           if (!ok) return;
@@ -755,9 +866,9 @@ export async function runStdioBridge({
 
         if (response.status === 404 && sentSessionId && allowSessionReset && !sessionResetDone) {
           sessionResetDone = true;
-          const text = await response.text().catch(() => '');
+          const text = await readBodyOrEmpty();
           attempt.cleanup();
-          const outcome = await handleLostSession(sentSessionId, op, safeToRetry, suppressOutput);
+          const outcome = await handleLostSession(sentSessionId, op, resendAfterReset, suppressOutput);
           if (outcome === 'retry') continue;
           if (outcome === 'done') return;
           if (suppressOutput) throw new Error(`Remote MCP HTTP ${response.status}`);
@@ -769,20 +880,75 @@ export async function runStdioBridge({
         if (nextSession) sessionId = nextSession;
 
         if (response.status === 202 || response.status === 204) {
-          await response.text().catch(() => '');
+          await readBodyOrEmpty();
           return;
         }
 
         const contentType = (response.headers.get('content-type') || '').toLowerCase();
 
         if (!response.ok) {
-          const text = await response.text().catch(() => '');
+          const text = await readBodyOrEmpty();
           if (suppressOutput) throw new Error(`Remote MCP HTTP ${response.status}`);
+          if (sendOnce && TRANSIENT_STATUSES.has(response.status)) {
+            forwardUncertainStatusBody(op, contentType, text);
+            return;
+          }
           emitNonOkError(op, response.status, contentType, text);
           return;
         }
 
         if (contentType.includes('text/event-stream')) {
+          if (sendOnce) {
+            const heldSessionErrors = [];
+            let streamError = null;
+            try {
+              await forwardSseBody(response, (msg) => {
+                if (op.isAllCancelled()) return;
+                if (sentSessionId && allowSessionReset && !sessionResetDone) {
+                  const { held, rest } = splitSessionErrors(msg);
+                  if (held.length > 0) {
+                    heldSessionErrors.push(...held);
+                    if (rest.length > 0) emit(rest);
+                    return;
+                  }
+                }
+                emit(msg);
+              });
+            } catch (err) {
+              // A deadline, a cancel or an abort wins over held session errors; a break does not.
+              if (
+                heldSessionErrors.length === 0
+                || attempt.isOpAborted() || err?.bridgeAbort || op.isAllCancelled()
+                || attempt.isTimedOut() || err?.bridgeTimeout
+              ) {
+                throw err;
+              }
+              streamError = err;
+            }
+            if (heldSessionErrors.length > 0) {
+              // A held session error is an answer: handled as at a clean end, also when the stream broke.
+              const emittedBeforeBreak = emittedAny;
+              sessionResetDone = true;
+              attempt.cleanup();
+              const partial = emittedAny || !allIdsHeld(op, heldSessionErrors);
+              const onlyIds = heldSessionIds(op, heldSessionErrors);
+              const outcome = await handleLostSession(sentSessionId, op, resendAfterReset, suppressOutput, { partial, onlyIds });
+              if (outcome === 'retry') continue;
+              if (outcome === 'failed') emit(heldSessionErrors);
+              if (streamError) {
+                // Each ID still without an answer gets what the break alone gives it.
+                if (!emittedBeforeBreak && !(streamError instanceof SyntaxError) && !streamError?.bridgeNoRetry) {
+                  log(streamError instanceof Error ? streamError.message : String(streamError));
+                  const noAnswer = new Error(NO_ANSWER_MESSAGE);
+                  noAnswer.bridgeNoRetry = true;
+                  throw noAnswer;
+                }
+                throw streamError;
+              }
+            }
+            return;
+          }
+
           let sessionLost = false;
           let bufferedSessionError = null;
           await forwardSseBody(response, (msg) => {
@@ -797,7 +963,7 @@ export async function runStdioBridge({
           if (sessionLost) {
             sessionResetDone = true;
             attempt.cleanup();
-            const outcome = await handleLostSession(sentSessionId, op, safeToRetry, suppressOutput);
+            const outcome = await handleLostSession(sentSessionId, op, resendAfterReset, suppressOutput);
             if (outcome === 'retry') continue;
             if (outcome === 'done') return;
             if (bufferedSessionError) emit(bufferedSessionError);
@@ -809,10 +975,26 @@ export async function runStdioBridge({
         if (!text.trim()) return;
         const parsed = JSON.parse(text);
 
-        if (sentSessionId && allowSessionReset && !sessionResetDone && containsSessionNotSupported(parsed)) {
+        if (sendOnce) {
+          if (sentSessionId && allowSessionReset && !sessionResetDone) {
+            const { held, rest } = splitSessionErrors(parsed);
+            if (held.length > 0) {
+              sessionResetDone = true;
+              if (rest.length > 0) emit(rest);
+              attempt.cleanup();
+              const partial = emittedAny || !allIdsHeld(op, held);
+              const onlyIds = heldSessionIds(op, held);
+              const outcome = await handleLostSession(sentSessionId, op, resendAfterReset, suppressOutput, { partial, onlyIds });
+              if (outcome === 'retry') continue;
+              if (outcome === 'done') return;
+              emit(held);
+              return;
+            }
+          }
+        } else if (sentSessionId && allowSessionReset && !sessionResetDone && containsSessionNotSupported(parsed)) {
           sessionResetDone = true;
           attempt.cleanup();
-          const outcome = await handleLostSession(sentSessionId, op, safeToRetry, suppressOutput);
+          const outcome = await handleLostSession(sentSessionId, op, resendAfterReset, suppressOutput);
           if (outcome === 'retry') continue;
           if (outcome === 'done') return;
           emit(parsed);
@@ -834,6 +1016,11 @@ export async function runStdioBridge({
           const ok = await waitWithCancel(transientDelayMs(transientRetries - 1), op);
           if (!ok) return;
           continue;
+        }
+        if (!emittedAny && sendOnce && !(err instanceof SyntaxError) && !err?.bridgeNoRetry) {
+          // The body broke before any message of this request reached the host.
+          log(err instanceof Error ? err.message : String(err));
+          throw new Error(NO_ANSWER_MESSAGE);
         }
         throw err;
       } finally {
@@ -859,7 +1046,7 @@ export async function runStdioBridge({
     }
 
     const requestIds = requestIdsOf(payload);
-    const op = createOperation(requestIds);
+    const op = createOperation(requestIds, sendOnceRequestIdsOf(payload));
     if (closing) op.abort(true);
 
     const cancelledIds = cancelledRequestIdsOf(payload);
