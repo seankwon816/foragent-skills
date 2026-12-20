@@ -15,7 +15,7 @@
     "url": "https://github.com/seankwon816/foragent-skills",
     "source": "github"
   },
-  "version": "0.3.19",
+  "version": "0.3.20",
   "remotes": [
     {
       "type": "streamable-http",
@@ -27,7 +27,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "foragent",
-      "version": "1.2.2",
+      "version": "1.2.3",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"
@@ -37,7 +37,7 @@
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "foragent",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"
