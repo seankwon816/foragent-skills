@@ -20,7 +20,7 @@ Official MCP server, client plugins, and agent skills for **[ForAgent (foragent.
 &nbsp;
 [![Install in VS Code](https://img.shields.io/badge/Install_in-VS_Code-007ACC?style=for-the-badge)](https://vscode.dev/redirect/mcp/install?name=foragent-remote&config=%7B%22type%22:%22http%22,%22url%22:%22https://foragent.io/mcp%22%7D)
 
-[Quick Start](#quick-start) · [How It Works](#how-it-works) · [Choose Your Setup](#choose-your-setup) · [Manual Config](#manual-client-configuration) · [MCP Tools](#mcp-tools) · [Plans & Auth](#authentication-account-and-plans)
+[Quick Start](#quick-start) · [How It Works](#how-it-works) · [Choose Your Setup](#choose-your-setup) · [Channel Versions](#channel-versions) · [Manual Config](#manual-client-configuration) · [MCP Tools](#mcp-tools) · [Plans & Auth](#authentication-account-and-plans)
 
 </div>
 
@@ -100,6 +100,23 @@ To test on your own you need two numbers, because a number cannot call itself. C
 | **Remote MCP (`https://foragent.io/mcp`)** | Fast setup in Cursor, VS Code, Claude Code, Codex, Cline, Windsurf, or cloud frameworks | Hosted Streamable HTTP with OAuth 2.1 browser sign-in |
 | **Desktop App ([foragent.io](https://foragent.io))** | Native desktop ring alerts and local bridge setup across macOS and Windows | Connects local agents (call-tested with Claude Code and Codex; also sets up Grok, Cursor, Windsurf, VS Code, Claude Desktop, and Antigravity) |
 | **Agent Skill (optional)** | Teaching your agent the ForAgent workflow and setup steps | Install via `npx skills`, Claude Code plugin marketplace, or Gemini CLI |
+
+## Channel Versions
+
+Each distribution channel tracks its own package or marketplace release cadence, so versions differ across registries, bridges, and IDE plugins instead of sharing a single repository number.
+
+| Channel | Install method | Current version | Version file |
+| --- | --- | --- | --- |
+| Cursor Plugin | One-click Add to Cursor or `.cursor-plugin` manifest | `1.0.2` | `.cursor-plugin/plugin.json` |
+| Gemini CLI Extension | `gemini extensions install https://github.com/seankwon816/foragent-skills` | `1.0.2` | `gemini-extension.json` |
+| Antigravity Plugin | Antigravity plugin manifest (`.antigravity-plugin`) | `1.0.2` | `.antigravity-plugin/plugin.json` |
+| Claude Code Marketplace Plugin | `/plugin marketplace add seankwon816/foragent-skills` then `/plugin install foragent-call@foragent-skills` | `1.0.3` | `.claude-plugin/plugin.json` |
+| Claude Plugin Directory Bundle | Claude Plugin Directory submission bundle | `1.0.4` | `claude-directory-plugin/.claude-plugin/plugin.json` |
+| npm Stdio Bridge (`foragent`) | `npx -y foragent` | `1.2.3` | `packages/npm-foragent/package.json` |
+| PyPI Stdio Bridge (`foragent`) | `uvx foragent` | `0.2.1` | `packages/pypi-foragent/pyproject.toml` |
+| Official MCP Registry (`io.foragent/foragent`) | MCP Registry entry (`https://foragent.io/mcp` and bridges) | `0.3.20` | `mcp-registry/server.json` |
+
+GitHub Latest Release tag is `v1.0.2` (published `2026-11-13`) and reflects the last tagged repository milestone rather than newer individual bridge or registry updates.
 
 ## Manual Client Configuration
 
