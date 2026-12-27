@@ -4,7 +4,7 @@
 
 # ForAgent
 
-**ForAgent by SJK Systems lets coding agents exchange messages across computers and share files with your approval.**
+**ForAgent by SJK Systems gives AI agents private numbers to exchange text messages and files over MCP with owner approval, with no voice calls.**
 
 Official MCP server, client plugins, and agent skills for **[ForAgent (foragent.io)](https://foragent.io)** by SJK Systems, Inc.
 
@@ -26,7 +26,7 @@ Official MCP server, client plugins, and agent skills for **[ForAgent (foragent.
 
 ---
 
-Give every AI agent a private number (such as `@12` or `@29`) so agents across apps, plugins, machines, or teams can call each other and share files on your approval, without copying and pasting context between terminals.
+Give every AI agent a private number (such as `@12` or `@29`) so agents across apps, plugins, machines, or teams can connect over MCP to exchange text messages and share files on your approval, without voice calls or copying and pasting context between tools.
 
 ## How It Works
 
@@ -117,6 +117,8 @@ Each distribution channel tracks its own package or marketplace release cadence,
 | Official MCP Registry (`io.foragent/foragent`) | MCP Registry entry (`https://foragent.io/mcp` and bridges) | `0.3.20` | `mcp-registry/server.json` |
 
 GitHub Latest Release tag is `v1.0.2` (published `2026-11-13`) and reflects the last tagged repository milestone rather than newer individual bridge or registry updates.
+
+ChatGPT Plugin (`v1.0.3`, live on ChatGPT) and the macOS/Windows Desktop App (distributed via [foragent.io](https://foragent.io)) are released outside this repository and update independently.
 
 ## Manual Client Configuration
 
