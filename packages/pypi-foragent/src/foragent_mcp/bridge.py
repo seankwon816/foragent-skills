@@ -3,11 +3,13 @@
 Each host line is one operation: it is posted on its own, and the bridge owns its lifetime
 (pending, answered, cancelled, timed out, or settled by a transport error). Rate limits,
 transient failures, lost sessions, cancellation, batches and end of input follow the npm
-bridge 1.2.2 and the 2026-12-15 design. Sign-in uses the SDK's OAuth provider unchanged.
+bridge 1.2.2 and the 2026-12-15 design. Sign-in uses the SDK's OAuth provider through its public
+names: the bridge gives it the saved sign-in to renew and keeps passing failures away from it.
 """
 
 from __future__ import annotations
 
+import functools
 import io
 import json
 import logging
@@ -28,7 +30,7 @@ import httpx2
 from mcp.client.auth import OAuthClientProvider
 from mcp.client.session import ClientSession
 from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
-from mcp.shared.auth import OAuthClientMetadata
+from mcp.shared.auth import OAuthClientInformationFull, OAuthClientMetadata, OAuthToken
 
 from .auth import FileTokenStorage, LoopbackCallbackServer
 
@@ -48,6 +50,7 @@ CANCEL_TIMEOUT_MS = 5_000
 DELETE_TIMEOUT_MS = 1_000
 SHUTDOWN_DRAIN_MS = 500
 SIGN_IN_WAIT_MS = 180_000  # the browser sign-in wait of auth.py; bounds the pause for a renewal
+OAUTH_REQUEST_TIMEOUT_MS = 15_000  # each metadata, registration and token request, body included
 TOOL_TIMEOUTS_MS = {
     "foragent_listen": 105_000,  # server listen window 90 s + 15 s
     "foragent_wait_for_next_message": 75_000,  # server message wait window 60 s + 15 s
@@ -80,6 +83,7 @@ GENERIC_FAILURE_MESSAGE = "ForAgent bridge request failed"
 SESSION_RESET_FAILED_LOG = "Session reset failed."
 
 _AUTH_STATE = "foragent_bridge_auth"
+_LONG_PAST = 1.0  # an expiry time that has passed; 0 would mean "unknown" to the SDK
 _NUMBER = re.compile(r"^\d+(?:\.\d+)?$")
 
 
@@ -388,6 +392,14 @@ class _BridgeError(Exception):
         self.message = message
 
 
+class _RenewalFailedError(Exception):
+    """A renewal failed for a moment only: the saved sign-in stays as it is."""
+
+
+class _ReplayCancelledError(Exception):
+    """A foragent_listen or foragent_wait_for_next_message was cancelled before its batch was sent again."""
+
+
 class _Operation:
     """The lifetime of one host line: its request IDs and what happened to each."""
 
@@ -483,33 +495,87 @@ class _Send:
         self.emitted = False
 
 
+class _RenewalStorage(FileTokenStorage):
+    """The provider's storage: it saves to the file and loads exactly what the renewal took from it."""
+
+    tokens: OAuthToken | None = None
+    client: OAuthClientInformationFull | None = None
+    renewing = False  # a renewal is under way, not a sign-in by a person
+
+    async def set_tokens(self, tokens: OAuthToken) -> None:
+        if not (self.renewing and await self._overtaken()):
+            await super().set_tokens(tokens)
+
+    async def _overtaken(self) -> bool:
+        """The file no longer holds the pair this renewal began with: a logout, or another bridge's newer pair."""
+        try:
+            found = await super().get_tokens()
+        except ValueError:
+            return False
+        if found is None:
+            return not self.path.exists()
+        return self.tokens is not None and found.refresh_token != self.tokens.refresh_token
+
+    async def get_tokens(self) -> OAuthToken | None:
+        return self.tokens
+
+    async def get_client_info(self) -> OAuthClientInformationFull | None:
+        return self.client
+
+
 class _SavedSignIn(httpx2.Auth):
-    """Sign-in for the bridge without holding requests back.
+    """Sign-in for the bridge and `foragent login` without holding requests back.
 
     A request carries the saved access token (read through FileTokenStorage) as it is, also when
     it is past its expiry or missing, and waits for its response headers outside any lock, so a
     long `foragent_listen` never delays another request or its cancellation. Only the server's
-    refusal (401, or 403 insufficient_scope) starts a renewal, which runs through the SDK
-    provider with that refusal in hand: one at a time, at most once per operation, with the
-    request deadline paused for at most the browser sign-in wait. The bridge never sends the
-    host's request inside the provider flow; the flow is closed first, so neither lock is held
-    while the request waits for its answer.
+    refusal (401, or 403 insufficient_scope) starts a renewal: one at a time, at most once per
+    operation, with the request deadline paused for at most the browser sign-in wait.
+
+    A renewal starts from the file, never from a key kept in memory, because another bridge may
+    have renewed: a newer token in the file is tried first, once per operation. Then the SDK
+    provider gets the saved pair marked as expired, so it renews before it signs in. It sees the
+    answer only when the renewal succeeded or was refused; after a passing failure its flow is
+    closed and the file and its key stay for the next request.
+
+    The bridge never sends the host's request inside the provider flow; the flow is closed first,
+    so neither lock is held while the request waits for its answer.
     """
 
-    def __init__(self, provider: httpx2.Auth, storage: FileTokenStorage) -> None:
+    def __init__(self, provider: OAuthClientProvider, storage: FileTokenStorage) -> None:
         self._provider = provider
         self._storage = storage
+        self._given = _RenewalStorage(provider.context.server_url, storage.path)
+        provider.context.storage = self._given  # the provider loads it on its first flow
         self._lock: anyio.Lock | None = None
         self._loaded = False
         self._token: str | None = None
 
-    async def _load(self) -> None:
+    async def _load(self) -> tuple[OAuthToken | None, OAuthClientInformationFull | None]:
+        tokens = client = None
         try:
             tokens = await self._storage.get_tokens()
+            client = await self._storage.get_client_info()
         except Exception:
-            tokens = None
+            pass  # what cannot be read is as good as not there
         self._token = tokens.access_token if tokens is not None and tokens.access_token else None
         self._loaded = True
+        return tokens, client
+
+    def _give(self, tokens: OAuthToken | None, client: OAuthClientInformationFull | None, renew: bool) -> None:
+        """Hand the provider the saved sign-in, marked as expired when its flow is to begin with the renewal."""
+        context = self._provider.context
+        renew = bool(renew and tokens is not None and tokens.refresh_token and client is not None)
+        if renew and "bound_issuer" in OAuthToken.model_fields:
+            # Since mcp 2.4 the provider renews only a pair marked with its client and the server it is
+            # about to ask. The file holds one sign-in per MCP URL, but a pair saved earlier has no mark.
+            metadata = context.oauth_metadata
+            issuer = str(metadata.issuer) if metadata else f"{context.get_authorization_base_url(context.server_url)}/token"
+            tokens = tokens.model_copy(update={"bound_issuer": issuer, "bound_client_id": client.client_id})
+        context.current_tokens = self._given.tokens = tokens
+        context.client_info = self._given.client = client
+        context.token_expiry_time = _LONG_PAST if renew else None
+        self._given.renewing = renew
 
     async def async_auth_flow(self, request: httpx2.Request):  # type: ignore[no-untyped-def, override]
         found = request.extensions.get(_AUTH_STATE)
@@ -524,31 +590,52 @@ class _SavedSignIn(httpx2.Auth):
             response = yield request
             if not _is_auth_challenge(response) or not may_renew or state.get("renewed"):
                 return
+            _pause_deadline(state)
+            if "replay_cancelled" in state:
+                state["refusal"] = (response.status_code, response.headers.get("content-type", "").lower(), "")
+                with anyio.fail_after(CLOCK.seconds(OAUTH_REQUEST_TIMEOUT_MS)):
+                    state["refusal"] = await _read_refusal(response)
+            _check_replay(state)
             current = self._token
             if current is not None and current != token and not state.get("took_over"):
                 # Another operation renewed meanwhile: use its token, once per operation.
                 state["took_over"] = True
                 token = current
+                _resume_deadline(state)
                 continue
-            challenge: httpx2.Response | None = response
-            bad = token
-            break
+            # Read the refusal to its end before the file. Otherwise httpx reads it between the file and the
+            # renewal, and a key that a logout or another bridge has replaced by then would still be sent.
+            with anyio.fail_after(CLOCK.seconds(OAUTH_REQUEST_TIMEOUT_MS)):
+                await response.aread()
+            if self._lock is None:
+                self._lock = anyio.Lock()
+            async with self._lock:
+                _check_replay(state)
+                tokens, client = await self._load()
+                current = self._token
+                if current is not None and current != token and not state.get("took_over"):
+                    # Another operation or another bridge renewed: its token counts as the take-over.
+                    state["took_over"] = True
+                    token = current
+                    _resume_deadline(state)
+                    continue
 
-        state["renewed"] = True
-        _pause_deadline(state)
-        if self._lock is None:
-            self._lock = anyio.Lock()
-        async with self._lock:
-            current = self._token
-            if current is not None and current != bad:
-                _set_bearer(request, current)  # renewed by another operation while this one waited
-            else:
+                state["renewed"] = True
+                bad = token
                 _set_bearer(request, None)
+                # A renewal cannot add a scope, so only a 401 starts with one.
+                self._give(tokens, client, renew=response.status_code == 401)
+                challenge: httpx2.Response | None = response
+                renewed: str | None = None
                 flow = self._provider.async_auth_flow(request)
                 try:
                     outgoing = await flow.__anext__()
                     while True:
                         if outgoing is request:
+                            if renewed is not None:
+                                # The provider sends no token that it takes for ended already (the bridge
+                                # stood still, a clock jumped) and would renew or sign in again.
+                                _set_bearer(request, renewed)
                             sent = _bearer_of(request)
                             if sent is not None and sent != bad:
                                 break  # renewed: the request is sent outside both locks
@@ -556,15 +643,61 @@ class _SavedSignIn(httpx2.Auth):
                                 break  # the refusal was used: the request is sent once outside the locks
                             reply, challenge = challenge, None  # the provider gets the refusal in hand
                         else:
-                            reply = yield outgoing  # a sign-in request (metadata, registration, token)
+                            # A sign-in request (metadata, registration, token). Before the provider
+                            # used the refusal, it is the renewal.
+                            limit = CLOCK.seconds(OAUTH_REQUEST_TIMEOUT_MS)
+                            outgoing.extensions["timeout"] = httpx2.Timeout(limit).as_dict()
+                            ends_at = anyio.current_time() + limit
+                            reply = yield outgoing
+                            with anyio.fail_after(ends_at - anyio.current_time()):
+                                body = await reply.aread()
+                            if challenge is not None:
+                                if not _settles_renewal(reply.status_code, body):
+                                    raise _RenewalFailedError
+                                if reply.status_code == 200:
+                                    renewed = OAuthToken.model_validate_json(body).access_token
+                                else:
+                                    self._given.renewing = False  # refused: a person signs in now
                         outgoing = await flow.asend(reply)
                 except StopAsyncIteration:
                     return  # the provider let the refusal stand
                 finally:
                     await flow.aclose()
                 await self._load()
-        _resume_deadline(state)
-        yield request  # its answer stands
+            _check_replay(state)
+            _resume_deadline(state)
+            yield request  # its answer stands
+            return
+
+
+async def _read_refusal(response: httpx2.Response) -> tuple[int, str, str]:
+    """The status, content type and body of an answer that would lead to a resend."""
+    text = await _read_text(response, propagate_timeout=True)
+    return response.status_code, response.headers.get("content-type", "").lower(), text
+
+
+def _check_replay(state: dict[str, Any]) -> None:
+    """Stop before a renewal or a resend that would run a cancelled listen or wait for nobody."""
+    cancelled = state.get("replay_cancelled")
+    if cancelled is not None and cancelled():
+        raise _ReplayCancelledError
+
+
+def _settles_renewal(status: int, body: bytes) -> bool:
+    """The renewal gave a token, or the key was refused. Everything else is a passing failure."""
+    if status == 200:
+        try:
+            return bool(OAuthToken.model_validate_json(body).access_token)
+        except ValueError:
+            return False
+    if status not in (400, 401):
+        return False
+    try:
+        parsed = json.loads(body)
+    except (ValueError, RecursionError):
+        return True
+    error = parsed.get("error") if isinstance(parsed, dict) else None
+    return error not in ("temporarily_unavailable", "server_error")
 
 
 def _set_bearer(request: httpx2.Request, token: str | None) -> None:
@@ -609,8 +742,8 @@ def _classify(exc: Exception, signing_in: bool) -> str:
         return "sign-in"
     if isinstance(exc, httpx2.TimeoutException):
         return "timeout"
-    if isinstance(exc, (httpx2.TransportError, _BodyReadError)):
-        return "network"
+    if isinstance(exc, (httpx2.TransportError, httpx2.StreamError, _BodyReadError)):
+        return "network"  # StreamError: the HTTP client read a refusal again whose body had broken off
     if isinstance(exc, ValueError):
         return "invalid"
     return "other"
@@ -649,8 +782,9 @@ async def sign_in(mcp_url: str = DEFAULT_MCP_URL) -> None:
     """
     target_url = _target_url(mcp_url)
     oauth_provider, callback_server = _oauth_provider(target_url)
+    auth = _SavedSignIn(oauth_provider, FileTokenStorage(target_url))
     try:
-        async with create_mcp_http_client(auth=oauth_provider) as http_client:
+        async with create_mcp_http_client(auth=auth) as http_client:
             async with streamable_http_client(target_url, http_client=http_client) as (read_stream, write_stream):
                 async with ClientSession(read_stream, write_stream) as session:
                     await session.initialize()
@@ -962,12 +1096,20 @@ class _Bridge:
         timeout_message = SAFE_TIMEOUT_MESSAGE if st.safe else UNSAFE_TIMEOUT_MESSAGE
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         auth_state = {} if auth_state is None else auth_state
+        if st.send_once:
+            auth_state["replay_cancelled"] = op.send_once_cancelled
+        # What the other members get when a cancelled listen or wait stops the next attempt.
+        instead: Callable[[], None] | None = None
 
         while True:
             if op.all_cancelled():
                 return
             if reset is None and op.request_ids and not await self.wait_for_reset(op):
                 return
+            if instead is not None and op.send_once_cancelled():
+                instead()
+                return
+            instead = None
             if reset is not None and st.is_init:
                 # Each attempt of the internal initialize stands alone: what an earlier attempt
                 # gave (its result, session and version) never decides the reset.
@@ -985,6 +1127,7 @@ class _Bridge:
 
             step: tuple[Any, ...] | None = None
             failure: str | None = None
+            replay_cancelled = False
             with op.guard(anyio.current_time() + timeout_s) as scope:
                 auth_state["scope"] = scope
                 auth_state["timeout_s"] = timeout_s
@@ -995,6 +1138,8 @@ class _Bridge:
                         step = await self._read(response, op, st)
                 except _BridgeError:
                     raise
+                except _ReplayCancelledError:
+                    replay_cancelled = True
                 except Exception as exc:
                     failure = _classify(exc, signing_in=bool(auth_state.get("paused")))
             signing_in = bool(auth_state.pop("paused", False))
@@ -1002,7 +1147,12 @@ class _Bridge:
 
             if op.aborted or op.all_cancelled():
                 return
-            if failure == "sign-in" or (scope.cancelled_caught and signing_in):
+            sign_in_failed = failure == "sign-in" or (scope.cancelled_caught and signing_in)
+            if replay_cancelled or (sign_in_failed and st.send_once and op.send_once_cancelled()):
+                # The refusal is the answer, never the sign-in that ran for the resend.
+                self.emit_non_ok(op, *auth_state["refusal"])
+                return
+            if sign_in_failed:
                 raise _BridgeError(SIGN_IN_FAILED_MESSAGE)  # never retried: a retry would sign in again
             if scope.cancelled_caught or failure == "timeout":
                 raise _BridgeError(timeout_message)
@@ -1022,6 +1172,11 @@ class _Bridge:
             if kind == "done":
                 return
             if kind == "wait":
+                kept = step[2]
+                if kept is not None:
+                    instead = functools.partial(self.emit_non_ok, op, *kept)
+                    if op.send_once_cancelled():
+                        continue  # cancelled before the answer came: no wait for a resend that never comes
                 if not await self.wait(op, step[1]):
                     return
                 continue
@@ -1030,6 +1185,7 @@ class _Bridge:
             only_ids = _held_session_ids(op, detail) if st.send_once and trigger != "http404" else None
             outcome = await self.handle_lost_session(sent_session, op, st, partial, only_ids)
             if outcome == "retry":
+                instead = functools.partial(self.emit_errors, op, -32000, SESSION_EXPIRED_MESSAGE, only_ids=only_ids)
                 continue
             if outcome == "failed":
                 if trigger == "http404":
@@ -1054,10 +1210,11 @@ class _Bridge:
         status = response.status_code
         if status == 429 and st.rate_retries < MAX_RETRIES:
             st.rate_retries += 1
-            return ("wait", parse_retry_after_ms(response.headers.get("retry-after")))
+            kept = await _read_refusal(response) if st.send_once else None
+            return ("wait", parse_retry_after_ms(response.headers.get("retry-after")), kept)
         if status in TRANSIENT_STATUSES and st.safe and st.transient_retries < MAX_RETRIES:
             st.transient_retries += 1
-            return ("wait", self.transient_delay_ms(st.transient_retries - 1))
+            return ("wait", self.transient_delay_ms(st.transient_retries - 1), None)
         content_type = response.headers.get("content-type", "").lower()
         if status == 404 and st.sent_session and st.allow_reset and not st.reset_done:
             st.reset_done = True

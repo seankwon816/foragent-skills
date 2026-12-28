@@ -37,6 +37,11 @@ class FakeForAgent:
         self.post_hook: Any = None
         # discovery_gate (a threading.Event) holds the protected resource metadata answer until set.
         self.discovery_gate: Any = None
+        # refresh_hook(handler, form) runs before a renewal is judged and may answer it itself.
+        self.refresh_hook: Any = None
+        # Every renewal key and every MCP post (message, bearer) the server saw, in order.
+        self.refresh_keys: list[str] = []
+        self.mcp_posts: list[tuple[Any, str]] = []
         self._codes: dict[str, tuple[str, str]] = {}
         self._lock = threading.Lock()
         fake = self
@@ -154,6 +159,9 @@ class FakeForAgent:
                 elif path == "/token":
                     self._token({k: v[0] for k, v in parse_qs(raw.decode()).items()})
                 elif path == "/mcp":
+                    bearer = (self.headers.get("Authorization") or "").removeprefix("Bearer ")
+                    with fake._lock:
+                        fake.mcp_posts.append((json.loads(raw), bearer))
                     if fake.post_hook is not None and fake.post_hook(self, json.loads(raw)):
                         return
                     if self._authorized():
@@ -163,6 +171,11 @@ class FakeForAgent:
 
             def _token(self, form: dict[str, str]) -> None:
                 client_id = None
+                if form.get("grant_type") == "refresh_token":
+                    with fake._lock:
+                        fake.refresh_keys.append(form.get("refresh_token", ""))
+                    if fake.refresh_hook is not None and fake.refresh_hook(self, form):
+                        return
                 with fake._lock:
                     if form.get("grant_type") == "authorization_code":
                         record = fake._codes.pop(form.get("code", ""), None)
@@ -265,6 +278,33 @@ class FakeForAgent:
     def _expired(self, token: str) -> bool:
         # Called with self._lock held.
         return self.enforce_expiry and time.monotonic() > self._token_expiry.get(token, float("inf"))
+
+    def issue_saved_sign_in(self) -> dict[str, Any]:
+        """A finished sign-in as the bridge saves it: the client and a pair the server knows."""
+        client_id = f"client_{secrets.token_hex(6)}"
+        access_token, refresh_token = self._issue("access"), self._issue("refresh")
+        with self._lock:
+            self.clients.add(client_id)
+            self.access_tokens.add(access_token)
+            self.refresh_tokens[refresh_token] = client_id
+        return {
+            "client_info": {
+                "client_id": client_id,
+                "client_id_issued_at": 0,
+                "redirect_uris": ["http://127.0.0.1:1/callback"],
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"],
+                "token_endpoint_auth_method": "none",
+                "issuer": f"{self.origin}/",
+            },
+            "tokens": {
+                "access_token": access_token,
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "scope": " ".join(SCOPES),
+                "refresh_token": refresh_token,
+            },
+        }
 
     def revoke_access_tokens(self) -> None:
         with self._lock:
