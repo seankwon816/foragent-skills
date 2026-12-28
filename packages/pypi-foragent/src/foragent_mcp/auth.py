@@ -61,6 +61,10 @@ class FileTokenStorage(TokenStorage):
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent, delete=False) as stream:
             tmp = Path(stream.name)
             try:
+                try:
+                    os.chmod(tmp, 0o600)
+                except OSError:
+                    pass  # a file system without modes must not lose the sign-in
                 json.dump(data, stream)
                 stream.close()
                 tmp.replace(self.path)

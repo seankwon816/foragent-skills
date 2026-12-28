@@ -1199,7 +1199,8 @@ class ExtraCaseTests(BridgeTestCase):
         self.assertIsNone(bridge.wait_id(1, 10).get("error"))
         self.assertEqual(self._redirects(), 1, "a saved sign-in needs no browser")
 
-        # Renewal success: the server forgets the token, one sign-in, one retry that reaches the server.
+        # Renewal success: the server forgets the token and its key, one sign-in, one retry that reaches the server.
+        fake.refuse_refresh = True
         fake.revoke_access_tokens()
         bridge.send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         renewed = bridge.wait_id(2, 15)
@@ -1238,28 +1239,29 @@ class ExtraCaseTests(BridgeTestCase):
 
     def test_x1_refresh_success_and_failed_refresh_sign_in_at_most_once(self) -> None:
         fake = self._fake()
-        fake.expires_in = 1
+        fake.expires_in = 3
         fake.enforce_expiry = True  # the server refuses an expired token; that refusal starts the renewal
         bridge = self._oauth_bridge(fake)
         bridge.send(INIT_REQUEST)
         self.assertIsNone(bridge.wait_id(1, 15).get("error"))
         self.assertEqual(self._redirects(), 1, "first start signs in once")
 
-        sleep(1.3)
+        sleep(3.2)
+        fake.expires_in = 3600  # a slow machine must not outlive the new token before it is used
         bridge.send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         self.assertEqual(bridge.wait_id(2, 15)["error"]["code"], -32601)
         self.assertEqual(fake.counts["refresh"], 1, "an expired token is refreshed")
         self.assertEqual(self._redirects(), 1, "a refresh needs no browser")
 
         fake.refuse_refresh = True
-        sleep(1.3)
+        fake.revoke_access_tokens()
         bridge.send({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
         self.assertEqual(bridge.wait_id(3, 15)["error"]["code"], -32601)
         self.assertEqual(fake.counts["refresh_attempt"], 2)
         self.assertEqual(self._redirects(), 2, "a failed refresh leads to one sign-in")
 
         fake.decline = True
-        sleep(1.3)
+        fake.revoke_access_tokens()
         bridge.send({"jsonrpc": "2.0", "id": 4, "method": "tools/list"})
         self.assertIn("error", bridge.wait_id(4, 15))
         sleep(0.5)
@@ -2405,12 +2407,13 @@ class SavedSignInTests(BridgeTestCase):
         self._hide(fake, bridge)
 
     # x1 (point 11) -------------------------------------------------------------------------
-    def test_x1_renewal_pause_ends_at_the_sign_in_wait_when_metadata_never_answers(self) -> None:
+    def test_x1_sign_in_ends_at_the_request_limit_when_metadata_never_answers(self) -> None:
         fake = self._fake()
-        bridge = self._signed_in_bridge(fake, {"scale": 0.02, "random": 0})  # 180 s sign-in wait is 3.6 s here
+        bridge = self._signed_in_bridge(fake, {"scale": 0.05, "random": 0})  # 15 s is 0.75 s here, the 180 s wait 9 s
         gate = threading.Event()
         self.addCleanup(gate.set)
         fake.discovery_gate = gate
+        fake.refuse_refresh = True
         fake.revoke_access_tokens()
         before = dict(fake.counts)
         sent_at = time.monotonic()
@@ -2418,19 +2421,20 @@ class SavedSignInTests(BridgeTestCase):
         res = bridge.wait_id(2, 10.0)
         elapsed = time.monotonic() - sent_at
         self.assertEqual(res["error"]["message"], SIGN_IN_FAILED)
-        self.assertGreater(elapsed, 3.0, f"the request lifetime (0.6 s here) is paused during the renewal: {elapsed:.3f}")
-        self.assertLess(elapsed, 5.6, f"the pause ends at the sign-in wait: {elapsed:.3f}")
+        self.assertGreater(elapsed, 0.7, f"the metadata request has its 15 s: {elapsed:.3f}")
+        self.assertLess(elapsed, 5.0, f"it ends at its own limit, not at the sign-in wait: {elapsed:.3f}")
         sleep(0.5)
         self.assertEqual(len(responses_for(bridge, 2)), 1)
         self.assertEqual(self._redirects(), 1, "no browser sign-in")
         self.assertEqual(fake.counts["authorize"], before.get("authorize", 0))
-        self.assertEqual(fake.counts["requests"] - before["requests"], 2, "one POST and one metadata request, no retry")
+        self.assertEqual(fake.counts["requests"] - before["requests"], 3, "one POST, one refused renewal and one metadata request, no retry")
         self._hide(fake, bridge)
 
     # x1 (point 12) -------------------------------------------------------------------------
     def test_x1_one_browser_sign_in_per_session_reset(self) -> None:
         fake = self._fake()
         bridge = self._signed_in_bridge(fake)
+        fake.refuse_refresh = True
         stage = {"n": 0}
 
         def hook(handler: Any, message: Any) -> bool:
@@ -2472,14 +2476,14 @@ class SavedSignInTests(BridgeTestCase):
         fixture never answers a POST of `foragent_listen` that carries no bearer."""
         fake.enforce_expiry = True
         bridge = self._signed_in_bridge(fake)
-        fake.expires_in = 1
+        fake.expires_in = 3
+        fake.refuse_refresh = True
         fake.revoke_access_tokens()
         bridge.send({"jsonrpc": "2.0", "id": 5, "method": "tools/list"})
         self.assertEqual(bridge.wait_id(5, 20.0)["error"]["code"], -32601)
         self.assertEqual(self._redirects(), 2, "the first renewal")
         fake.expires_in = 3600
-        fake.refuse_refresh = True
-        sleep(1.6)  # the renewed token is now past its expiry
+        sleep(3.6)  # the renewed token is now past its expiry
         seen: dict[str, Any] = {"listen_in": threading.Event(), "closed": threading.Event(), "unsigned": 0}
 
         def hook(handler: Any, message: Any) -> bool:
@@ -2583,7 +2587,8 @@ class SavedSignInTests(BridgeTestCase):
         self.assertEqual(posts, 3, "its token, the taken-over token, then its own renewal")
         self.assertIn("error", res)
         self.assertEqual(len(responses_for(bridge, 1001)), 1)
-        self.assertEqual(self._redirects(), 4, "1 itself never signs in: the login plus three other renewals")
+        self.assertEqual(fake.counts["refresh"], 4, "one renewal of its own plus three other renewals")
+        self.assertEqual(self._redirects(), 1, "the login: a renewal with a good key needs no browser")
         self._hide(fake, bridge)
 
 
