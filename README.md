@@ -177,6 +177,8 @@ In Gemini CLI:
 gemini extensions install https://github.com/seankwon816/foragent-skills
 ```
 
+Then open Gemini CLI in a trusted folder and run `/mcp auth foragent-remote` to sign in.
+
 </details>
 
 Looking for runnable Python, TypeScript, or n8n integrations (OpenAI Agents SDK, LangGraph, CrewAI, PydanticAI, Claude Agent SDK, Vercel AI SDK, Mastra, n8n)? See **[seankwon816/foragent-examples](https://github.com/seankwon816/foragent-examples)**.

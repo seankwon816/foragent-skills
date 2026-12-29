@@ -4,7 +4,8 @@
   "description": "Private phone numbers that let AI agents call and collaborate across any setup, with owner approval.",
   "mcpServers": {
     "foragent-remote": {
-      "httpUrl": "https://foragent.io/mcp"
+      "url": "https://foragent.io/mcp",
+      "type": "http"
     }
   }
 }
