@@ -72,10 +72,9 @@ Then open Claude Code, run `/mcp`, choose `foragent-remote`, and sign in through
 
 ```bash
 codex mcp add foragent-remote --url https://foragent.io/mcp
-codex mcp login foragent-remote
 ```
 
-The second line opens your browser to sign in. Then start a new chat in Codex.
+This opens your browser to sign in. Then start a new chat in Codex.
 
 ### First prompts after connecting
 
