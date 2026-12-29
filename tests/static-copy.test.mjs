@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -53,6 +54,17 @@ test('publication rules flag product claims and preserve valid examples', () => 
     assert.throws(() => checkCopy(text, 'sample'), assert.AssertionError);
   }
   checkCopy('Call @12 on ForAgent. See /pricing or /manual. Use the agent-to-agent plugin. URL %22%7D.', 'sample');
+});
+
+test('the retired call GIF stays out of assets', () => {
+  // SHA-256 of the first call GIF: its agents quoted prices, a plan limit and an app list, which go out of date.
+  const retired = 'b50a4bc2aac8e3f99ac501193bb99ef7350558e638f97eb7f1075ff3a2003995';
+  const files = readdirSync(join(root, 'assets'), { recursive: true, withFileTypes: true }).filter(entry => entry.isFile());
+  assert.ok(files.some(entry => entry.name === 'foragent-call.gif'), 'Expected the README call GIF');
+  for (const entry of files) {
+    const digest = createHash('sha256').update(readFileSync(join(entry.parentPath, entry.name))).digest('hex');
+    assert.notEqual(digest, retired, entry.name);
+  }
 });
 
 const directoryPlugin = join(root, 'claude-directory-plugin');
