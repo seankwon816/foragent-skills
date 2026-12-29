@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { checkPackagePins, liveServer } from '../scripts/check-registry-versions.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 
@@ -113,4 +114,49 @@ test('version mismatch in README Channel Versions table fails check', () => {
     () => verifyChannelVersions(root, brokenReadme),
     /README Channel Versions mismatch for packages\/npm-foragent\/package\.json/,
   );
+});
+
+const OURS = [{ registryType: 'npm', identifier: 'foragent' }, { registryType: 'pypi', identifier: 'foragent' }];
+const entry = (npm, pypi) => ({
+  name: 'io.foragent/foragent', version: '0.3.20',
+  packages: [{ ...OURS[0], version: npm }, { ...OURS[1], version: pypi }],
+});
+/** The two package registries as they answer; `down` names one that gives no answer. */
+const registries = ({ down } = {}) => async (url) => {
+  const host = new URL(url).host;
+  if (host === down) throw new Error(`HTTP 503 from ${url}`);
+  return host === 'pypi.org' ? { info: { version: '0.2.2' } } : { version: '1.2.3' };
+};
+const statuses = async (...args) => (await checkPackagePins(...args)).map((row) => `${row.channel} ${row.status}`);
+
+test('the same server version with an old PyPI pin is drift', async () => {
+  assert.deepEqual(await statuses(entry('1.2.3', '0.2.1'), OURS, registries()),
+    ['MCP Registry pin npm (foragent) match', 'MCP Registry pin pypi (foragent) drift']);
+});
+
+test('pins that are the newest versions match', async () => {
+  assert.deepEqual(await statuses(entry('1.2.3', '0.2.2'), OURS, registries()),
+    ['MCP Registry pin npm (foragent) match', 'MCP Registry pin pypi (foragent) match']);
+});
+
+test('a registry without an answer is unavailable, never drift', async () => {
+  assert.deepEqual(await statuses(entry('1.2.3', '0.2.1'), OURS, registries({ down: 'pypi.org' })),
+    ['MCP Registry pin npm (foragent) match', 'MCP Registry pin pypi (foragent) unavailable']);
+});
+
+test('a package that is missing from the live entry is drift', async () => {
+  const live = entry('1.2.3', '0.2.2');
+  live.packages.pop();
+  assert.deepEqual(await statuses(live, OURS, registries()),
+    ['MCP Registry pin pypi (foragent) drift', 'MCP Registry pin npm (foragent) match']);
+});
+
+test('the entry marked latest is read, not another server of a similar name', async () => {
+  const latest = { 'io.modelcontextprotocol.registry/official': { isLatest: true } };
+  const server = await liveServer('io.foragent/foragent', async () => ({ servers: [
+    { server: { name: 'io.foragent/foragent-old', version: '9.0.0' }, _meta: latest },
+    { server: { name: 'io.foragent/foragent', version: '0.3.20' }, _meta: latest },
+    { server: { name: 'io.foragent/foragent', version: '0.3.19' } },
+  ] }));
+  assert.equal(server.version, '0.3.20');
 });

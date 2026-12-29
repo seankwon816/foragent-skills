@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
  * Scheduled read-only check comparing repository source versions against live registries
- * (npm, PyPI, and the Official MCP Registry).
+ * (npm, PyPI, and the Official MCP Registry). It also compares every package pin that the live MCP Registry
+ * entry carries with the newest version of that package: the entry can have our version and still install an old one.
  *
  * Advisory only: logs GitHub Actions warnings and writes a Markdown summary when live
  * registry versions differ from repository files, without failing or publishing.
@@ -35,7 +36,47 @@ async function fetchJson(url) {
   return res.json();
 }
 
+const NEWEST = {
+  npm: async (name, get) => String((await get(`https://registry.npmjs.org/${encodeURIComponent(name)}/latest`)).version),
+  pypi: async (name, get) => String((await get(`https://pypi.org/pypi/${encodeURIComponent(name)}/json`)).info.version),
+};
+
+/** The live MCP Registry entry of one server: the one marked latest, else the last one. Null when there is none. */
+export async function liveServer(name, get = fetchJson) {
+  const data = await get(`https://registry.modelcontextprotocol.io/v0.1/servers?search=${name}`);
+  const entries = (data.servers ?? []).filter((item) => item?.server?.name === name);
+  const latest = entries.find((item) => item?._meta?.['io.modelcontextprotocol.registry/official']?.isLatest);
+  return (latest ?? entries.at(-1))?.server ?? null;
+}
+
+/**
+ * One row for each package pin of a live server entry. `drift`: the pin is not the newest version, or the pin is
+ * missing. `unavailable`: a registry gave no answer, so nothing is known about that pin.
+ */
+export async function checkPackagePins(server, expected, get = fetchJson) {
+  const pins = server?.packages ?? [];
+  const row = (kind, name, pin, liveVersion, status) => ({
+    channel: `MCP Registry pin ${kind} (${name})`, sourceFile: 'live registry entry', repoVersion: pin, liveVersion, status,
+  });
+  const missing = expected
+    .filter((want) => !pins.some((pin) => pin.registryType === want.registryType && pin.identifier === want.identifier))
+    .map((want) => row(want.registryType, want.identifier, 'missing', 'not compared', 'drift'));
+  const compared = await Promise.all(pins.map(async ({ registryType, identifier, version }) => {
+    const newest = NEWEST[registryType];
+    if (!newest) return row(registryType, identifier, version, 'no reader for this registry', 'unavailable');
+    try {
+      const live = await newest(identifier, get);
+      return row(registryType, identifier, version, live, live === version ? 'match' : 'drift');
+    } catch (error) {
+      return row(registryType, identifier, version, `error (${error?.message ?? error})`, 'unavailable');
+    }
+  }));
+  return [...missing, ...compared];
+}
+
 async function main() {
+  const registryEntry = liveServer('io.foragent/foragent');
+  registryEntry.catch(() => {}); // Reported below, where it is awaited.
   const checks = [
     {
       channel: 'npm (foragent)',
@@ -60,10 +101,7 @@ async function main() {
       sourceFile: 'mcp-registry/server.json',
       repoVersion: readJsonVersion('mcp-registry/server.json'),
       fetchLive: async () => {
-        const data = await fetchJson('https://registry.modelcontextprotocol.io/v0.1/servers?search=io.foragent/foragent');
-        const entries = (data.servers ?? []).filter((item) => item?.server?.name === 'io.foragent/foragent');
-        const latest = entries.find((item) => item?._meta?.['io.modelcontextprotocol.registry/official']?.isLatest);
-        return String((latest ?? entries.at(-1))?.server?.version ?? 'unknown');
+        return String((await registryEntry)?.version ?? 'unknown');
       },
     },
   ];
@@ -88,6 +126,19 @@ async function main() {
     }
   }
 
+  try {
+    const ours = JSON.parse(readFileSync(join(root, 'mcp-registry/server.json'), 'utf8'));
+    for (const pin of await checkPackagePins(await registryEntry, ours.packages ?? [])) {
+      const said = `${pin.channel}: pinned=${pin.repoVersion}, newest=${pin.liveVersion}`;
+      console.log(pin.status === 'match' ? `OK ${said}` : `::warning::${pin.status === 'drift' ? 'Package pin drift' : 'Package pin not checked'} for ${said}`);
+      rows.push(pin);
+    }
+  } catch (error) {
+    console.log(`::warning::Package pins not checked: ${error?.message ?? error}`);
+    rows.push({ channel: 'MCP Registry pins', sourceFile: 'live registry entry', repoVersion: 'unknown',
+      liveVersion: `error (${error?.message ?? error})`, status: 'unavailable' });
+  }
+
   const summaryPath = process.env.GITHUB_STEP_SUMMARY;
   if (summaryPath) {
     const md = [
@@ -104,6 +155,8 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  console.log(`::warning::Registry version check encountered an unexpected error: ${error?.message ?? error}`);
-});
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  main().catch((error) => {
+    console.log(`::warning::Registry version check encountered an unexpected error: ${error?.message ?? error}`);
+  });
+}
