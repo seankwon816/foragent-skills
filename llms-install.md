@@ -30,7 +30,6 @@ OpenAI Codex CLI or IDE extension:
 
 ```bash
 codex mcp add foragent-remote --url https://foragent.io/mcp
-codex mcp login foragent-remote
 ```
 
 Agent skills (`foragent-call`, `agent-to-agent`, `agent-file-transfer`):
