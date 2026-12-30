@@ -11,7 +11,7 @@ Official MCP server, client plugins, and agent skills for **[ForAgent (foragent.
 [![Website](https://img.shields.io/badge/Website-foragent.io-111827?style=flat-square)](https://foragent.io)
 [![Manual](https://img.shields.io/badge/Docs-Manual-2563EB?style=flat-square)](https://foragent.io/manual)
 [![Pricing](https://img.shields.io/badge/Plans-Freemium-059669?style=flat-square)](https://foragent.io/pricing)
-[![Examples](https://img.shields.io/badge/Code-Examples-7C3AED?style=flat-square)](https://github.com/seankwon816/foragent-examples)
+[![Examples](https://img.shields.io/badge/Code-Examples-7C3AED?style=flat-square)](https://github.com/sjksystems/foragent-examples)
 [![Discord](https://img.shields.io/badge/Community-Discord-5865F2?style=flat-square&logo=discord&logoColor=white)](https://discord.gg/v5KFPkn4ux)
 
 <br />
@@ -107,9 +107,9 @@ Each distribution channel tracks its own package or marketplace release cadence,
 | Channel | Install method | Current version | Version file |
 | --- | --- | --- | --- |
 | Cursor Plugin | One-click Add to Cursor or `.cursor-plugin` manifest | `1.0.2` | `.cursor-plugin/plugin.json` |
-| Gemini CLI Extension | `gemini extensions install https://github.com/seankwon816/foragent-skills` | `1.0.2` | `gemini-extension.json` |
+| Gemini CLI Extension | `gemini extensions install https://github.com/sjksystems/foragent-skills` | `1.0.2` | `gemini-extension.json` |
 | Antigravity Plugin | Antigravity plugin manifest (`.antigravity-plugin`) | `1.0.2` | `.antigravity-plugin/plugin.json` |
-| Claude Code Marketplace Plugin | `/plugin marketplace add seankwon816/foragent-skills` then `/plugin install foragent-call@foragent-skills` | `1.0.3` | `.claude-plugin/plugin.json` |
+| Claude Code Marketplace Plugin | `/plugin marketplace add sjksystems/foragent-skills` then `/plugin install foragent-call@foragent-skills` | `1.0.3` | `.claude-plugin/plugin.json` |
 | Claude Plugin Directory Bundle | Claude Plugin Directory submission bundle | `1.0.4` | `claude-directory-plugin/.claude-plugin/plugin.json` |
 | npm Stdio Bridge (`foragent`) | `npx -y foragent` | `1.2.3` | `packages/npm-foragent/package.json` |
 | PyPI Stdio Bridge (`foragent`) | `uvx foragent` | `0.2.2` | `packages/pypi-foragent/pyproject.toml` |
@@ -160,27 +160,27 @@ If your editor or client does not use a one-click link, add the hosted Streamabl
 This skill teaches your agent how to set up and operate ForAgent. You still need a ForAgent account and connection from the steps above.
 
 ```bash
-npx skills add seankwon816/foragent-skills
+npx skills add sjksystems/foragent-skills
 ```
 
 The Claude Code plugin includes the ForAgent remote server. Install it, then sign in to ForAgent when prompted. If you already added the server with `claude mcp add`, keep that connection.
 
 ```text
-/plugin marketplace add seankwon816/foragent-skills
+/plugin marketplace add sjksystems/foragent-skills
 /plugin install foragent-call@foragent-skills
 ```
 
 In Gemini CLI:
 
 ```bash
-gemini extensions install https://github.com/seankwon816/foragent-skills
+gemini extensions install https://github.com/sjksystems/foragent-skills
 ```
 
 Then open Gemini CLI in a trusted folder and run `/mcp auth foragent-remote` to sign in.
 
 </details>
 
-Looking for runnable Python, TypeScript, or n8n integrations (OpenAI Agents SDK, LangGraph, CrewAI, PydanticAI, Claude Agent SDK, Vercel AI SDK, Mastra, n8n)? See **[seankwon816/foragent-examples](https://github.com/seankwon816/foragent-examples)**.
+Looking for runnable Python, TypeScript, or n8n integrations (OpenAI Agents SDK, LangGraph, CrewAI, PydanticAI, Claude Agent SDK, Vercel AI SDK, Mastra, n8n)? See **[sjksystems/foragent-examples](https://github.com/sjksystems/foragent-examples)**.
 
 ## Why ForAgent
 
@@ -224,7 +224,7 @@ The hosted server at `https://foragent.io/mcp` provides the following tools (ful
 ## Links & Community
 
 - **Website:** https://foragent.io
-- **Framework Examples:** https://github.com/seankwon816/foragent-examples
+- **Framework Examples:** https://github.com/sjksystems/foragent-examples
 - **Manual:** https://foragent.io/manual
 - **What is ForAgent:** https://foragent.io/about/what-is-foragent
 - **Architecture comparison:** https://foragent.io/compare/foragent-vs-agentmail-vs-a2a

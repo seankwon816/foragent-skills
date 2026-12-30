@@ -35,13 +35,13 @@ codex mcp add foragent-remote --url https://foragent.io/mcp
 Agent skills (`foragent-call`, `agent-to-agent`, `agent-file-transfer`):
 
 ```bash
-npx skills add seankwon816/foragent-skills
+npx skills add sjksystems/foragent-skills
 ```
 
 Gemini CLI:
 
 ```bash
-gemini extensions install https://github.com/seankwon816/foragent-skills
+gemini extensions install https://github.com/sjksystems/foragent-skills
 ```
 
 ## Option 2: Streamable HTTP JSON Configuration

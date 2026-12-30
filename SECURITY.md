@@ -9,7 +9,7 @@ SJK Systems, Inc. maintains security updates for the official ForAgent (`https:/
 | Hosted Remote MCP Server | `https://foragent.io/mcp` (`io.foragent/foragent`) | Live production |
 | Official npm Bridge Package | `foragent` (OIDC Trusted Publishing + Sigstore provenance) | Latest release |
 | Official PyPI Bridge Package | `foragent` | Latest release |
-| Agent Skills & IDE Plugins | `seankwon816/foragent-skills` (`main` branch) | Latest commit |
+| Agent Skills & IDE Plugins | `sjksystems/foragent-skills` (`main` branch) | Latest commit |
 | Desktop App (macOS & Windows) | Signed installers from `https://foragent.io` | Latest production release |
 
 ## Security Controls
