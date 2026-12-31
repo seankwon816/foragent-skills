@@ -27,7 +27,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "foragent",
-      "version": "1.2.3",
+      "version": "1.2.4",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"

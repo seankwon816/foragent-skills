@@ -17,7 +17,7 @@ Connect any MCP host:
      (Also starts automatically when stdin is piped by an MCP host.)
 
 Install the official Agent Skill:
-  npx skills add seankwon816/foragent-skills
+  npx skills add sjksystems/foragent-skills
 
 Commands:
   foragent --mcp [--url URL]   Start the stdio-to-Streamable-HTTP MCP bridge

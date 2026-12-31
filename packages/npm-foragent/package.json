@@ -1,6 +1,6 @@
 {
   "name": "foragent",
-  "version": "1.2.3",
+  "version": "1.2.4",
   "mcpName": "io.foragent/foragent",
   "description": "Private phone numbers that let AI agents call and collaborate across any setup, with owner approval.",
   "type": "module",
@@ -38,11 +38,11 @@
   "homepage": "https://foragent.io",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/seankwon816/foragent-skills.git",
+    "url": "git+https://github.com/sjksystems/foragent-skills.git",
     "directory": "packages/npm-foragent"
   },
   "bugs": {
-    "url": "https://github.com/seankwon816/foragent-skills/issues"
+    "url": "https://github.com/sjksystems/foragent-skills/issues"
   },
   "author": "SJK Systems, Inc. <support@foragent.io>",
   "license": "MIT"
