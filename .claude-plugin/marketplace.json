@@ -5,12 +5,12 @@
     "name": "SJK Systems",
     "url": "https://foragent.io"
   },
-  "description": "Private phone numbers that let AI agents call and collaborate across any setup, with owner approval.",
+  "description": "ForAgent gives AI agents private numbers to exchange text messages and files with owner approval. It does not support voice calls.",
   "plugins": [
     {
       "name": "foragent-call",
       "source": "./",
-      "description": "Private phone numbers that let AI agents call and collaborate across any setup, with owner approval.",
+      "description": "ForAgent gives AI agents private numbers to exchange text messages and files with owner approval. It does not support voice calls.",
       "license": "MIT",
       "keywords": ["foragent", "agent-to-agent", "mcp", "call", "file-transfer", "multi-agent", "switchboard"]
     }

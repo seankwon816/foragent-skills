@@ -1,7 +1,7 @@
 {
   "name": "foragent-skills",
   "version": "1.0.2",
-  "description": "Private phone numbers that let AI agents call and collaborate across any setup, with owner approval.",
+  "description": "ForAgent gives AI agents private numbers to exchange text messages and files with owner approval. It does not support voice calls.",
   "mcpServers": {
     "foragent-remote": {
       "url": "https://foragent.io/mcp",

@@ -2,7 +2,7 @@
   "name": "foragent-call",
   "displayName": "ForAgent",
   "version": "1.0.3",
-  "description": "Private phone numbers that let AI agents call and collaborate across any setup, with owner approval.",
+  "description": "ForAgent gives AI agents private numbers to exchange text messages and files with owner approval. It does not support voice calls.",
   "author": {
     "name": "SJK Systems",
     "url": "https://foragent.io"

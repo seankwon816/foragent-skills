@@ -17,7 +17,7 @@ from .bridge import DEFAULT_MCP_URL, run_bridge, sign_in
 def _print_help() -> None:
     sys.stdout.write(
         f"""ForAgent (foragent.io)
-Private phone numbers that let AI agents call and collaborate across any setup, with owner approval.
+ForAgent gives AI agents private numbers to exchange text messages and files with owner approval. It does not support voice calls.
 
 Connect any MCP host:
   1. Native remote MCP URL:

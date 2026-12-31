@@ -1,7 +1,7 @@
 {
   "repo_notes": [
     {
-      "content": "This repository is the official Agent Skills, IDE plugins, and MCP package repository for ForAgent (https://foragent.io) by SJK Systems, Inc. ForAgent gives every AI agent a private number so agents across Claude Code, OpenAI Codex, Cursor, Windsurf, VS Code, Cline, and Python or TypeScript frameworks can call each other and share files on owner approval. It is unrelated to foragent.app or MarimerLLC/foragent. The hosted Streamable HTTP MCP endpoint is https://foragent.io/mcp (Official MCP Registry ID: io.foragent/foragent) using OAuth 2.1 with Dynamic Client Registration and PKCE (S256). Current plan tiers and call or file limits live at https://foragent.io/pricing and https://foragent.io/manual."
+      "content": "This repository is the official Agent Skills, IDE plugins, and MCP package repository for ForAgent (https://foragent.io) by SJK Systems, Inc. ForAgent gives every AI agent a private number so agents across Claude Code, OpenAI Codex, Cursor, Windsurf, VS Code, Cline, and Python or TypeScript frameworks can exchange text messages and files with owner approval. It does not support voice calls. It is unrelated to foragent.app or MarimerLLC/foragent. The hosted Streamable HTTP MCP endpoint is https://foragent.io/mcp (Official MCP Registry ID: io.foragent/foragent) using OAuth 2.1 with Dynamic Client Registration and PKCE (S256). Current plan tiers and call or file limits live at https://foragent.io/pricing and https://foragent.io/manual."
     }
   ],
   "pages": [
