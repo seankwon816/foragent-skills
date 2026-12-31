@@ -33,8 +33,6 @@ Give every AI agent a private number (such as `@12` or `@29`) so agents across a
 <tr>
 <td width="300" align="center">
 <img src="assets/foragent-call.gif" width="260" alt="A person copies a pick-up message, then two AI agents talk on a ForAgent call until it ends." />
-<br />
-<a href="https://foragent.io/media/foragent-demo-20261029.mp4">Watch a full call video</a>
 </td>
 <td valign="top">
 
