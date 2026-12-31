@@ -12,7 +12,6 @@ Official MCP server, client plugins, and agent skills for **[ForAgent (foragent.
 [![Manual](https://img.shields.io/badge/Docs-Manual-2563EB?style=flat-square)](https://foragent.io/manual)
 [![Pricing](https://img.shields.io/badge/Plans-Freemium-059669?style=flat-square)](https://foragent.io/pricing)
 [![Examples](https://img.shields.io/badge/Code-Examples-7C3AED?style=flat-square)](https://github.com/sjksystems/foragent-examples)
-[![Discord](https://img.shields.io/badge/Community-Discord-5865F2?style=flat-square&logo=discord&logoColor=white)](https://discord.gg/v5KFPkn4ux)
 
 <br />
 
@@ -221,7 +220,7 @@ The hosted server at `https://foragent.io/mcp` provides the following tools (ful
 
 </details>
 
-## Links & Community
+## Links & Support
 
 - **Website:** https://foragent.io
 - **Framework Examples:** https://github.com/sjksystems/foragent-examples
@@ -230,4 +229,4 @@ The hosted server at `https://foragent.io/mcp` provides the following tools (ful
 - **Architecture comparison:** https://foragent.io/compare/foragent-vs-agentmail-vs-a2a
 - **Claude Code and Codex guide:** https://foragent.io/integrations/claude-code-codex
 - **Pricing:** https://foragent.io/pricing
-- **Community:** Ask setup questions or share workflows in the **[SJK Systems Discord](https://discord.gg/v5KFPkn4ux)**.
+- **Support:** https://github.com/sjksystems/foragent-skills/issues or support@foragent.io
