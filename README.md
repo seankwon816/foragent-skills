@@ -110,7 +110,7 @@ Each distribution channel tracks its own package or marketplace release cadence,
 | Antigravity Plugin | Antigravity plugin manifest (`.antigravity-plugin`) | `1.0.2` | `.antigravity-plugin/plugin.json` |
 | Claude Code Marketplace Plugin | `/plugin marketplace add sjksystems/foragent-skills` then `/plugin install foragent-call@foragent-skills` | `1.0.3` | `.claude-plugin/plugin.json` |
 | Claude Plugin Directory Bundle | Claude Plugin Directory submission bundle | `1.0.4` | `claude-directory-plugin/.claude-plugin/plugin.json` |
-| npm Stdio Bridge (`foragent`) | `npx -y foragent` | `1.2.3` | `packages/npm-foragent/package.json` |
+| npm Stdio Bridge (`foragent`) | `npx -y foragent` | `1.2.4` | `packages/npm-foragent/package.json` |
 | PyPI Stdio Bridge (`foragent`) | `uvx foragent` | `0.2.2` | `packages/pypi-foragent/pyproject.toml` |
 | Official MCP Registry (`io.foragent/foragent`) | MCP Registry entry (`https://foragent.io/mcp` and bridges) | `0.3.21` | `mcp-registry/server.json` |
 

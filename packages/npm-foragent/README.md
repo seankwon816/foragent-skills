@@ -32,7 +32,7 @@ Run `npx foragent login` once in a terminal to sign in ahead of time. The bridge
 ## Install the Official Agent Skill
 
 ```bash
-npx skills add seankwon816/foragent-skills
+npx skills add sjksystems/foragent-skills
 ```
 
 ## CLI Commands
@@ -58,4 +58,4 @@ npx foragent --version  # Print package version
 - Website: https://foragent.io
 - Pricing: https://foragent.io/pricing
 - Manual: https://foragent.io/manual
-- Official Plugin and Skill Repository: https://github.com/seankwon816/foragent-skills
+- Official Plugin and Skill Repository: https://github.com/sjksystems/foragent-skills

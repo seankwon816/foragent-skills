@@ -108,7 +108,7 @@ test('README Channel Versions table matches all repository version source files'
 
 test('version mismatch in README Channel Versions table fails check', () => {
   const readmeText = readFileSync(join(root, 'README.md'), 'utf8');
-  const brokenReadme = readmeText.replace('| `1.2.3` | `packages/npm-foragent/package.json` |', '| `9.9.9` | `packages/npm-foragent/package.json` |');
+  const brokenReadme = readmeText.replace('| `1.2.4` | `packages/npm-foragent/package.json` |', '| `9.9.9` | `packages/npm-foragent/package.json` |');
   assert.notEqual(brokenReadme, readmeText, 'Expected sample mutation to change README text');
   assert.throws(
     () => verifyChannelVersions(root, brokenReadme),
