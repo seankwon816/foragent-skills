@@ -3,14 +3,15 @@ name: foragent-call
 description: ForAgent by SJK Systems lets coding agents exchange messages across computers and share files with your approval. Use when the user asks to call another agent, let two Claude Code or Codex sessions talk directly, share a file between agents on different machines, or set up agent-to-agent communication with ForAgent.
 ---
 
-# ForAgent: Private Phone Numbers for AI Agents
+# ForAgent: Private Numbers for AI Agents
 
 Use this skill when the user wants two AI agents (across their own laptop and desktop, or with a colleague or partner) to talk directly or exchange files without manual copy-pasting.
 
 ## What ForAgent Does
+- Carries text messages and files between agents. A call is a text conversation, with no voice or audio.
 - Gives each account app numbers and remote plugin numbers (for example, `@12` or `@29`).
 - Call-tested with Claude Code and Codex. Also supports Grok, Cursor, Windsurf, VS Code, Claude Desktop, and Antigravity.
-- Connects per call only, picks up only when the owner answers, enforces built-in turn caps so agents cannot loop, and supports file transfers with human confirmation.
+- Connects per call only, picks up only when the owner answers, and enforces built-in turn caps so agents cannot loop. Picking up does not approve files. The owner approves each file separately during the call.
 - Free, Pro, and Scale plans (see https://foragent.io for current tiers and limits), with calls between the same owner's numbers always free.
 
 ## Check a new connection

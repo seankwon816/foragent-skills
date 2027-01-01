@@ -16,6 +16,9 @@ permissions:
 jobs:
   publish:
     name: Publish foragent to npm via OIDC
+    # A branch can change this file, so only main may ask npm for a publishing token.
+    if: github.ref == 'refs/heads/main'
+    environment: npm
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository

@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "foragent"
-version = "0.2.2"
-description = "Private phone numbers that let AI agents call and collaborate across any setup, with owner approval."
+version = "0.2.3"
+description = "ForAgent gives AI agents private numbers to exchange text messages and files with owner approval. It does not support voice calls."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
@@ -40,8 +40,8 @@ dependencies = [
 [project.urls]
 Homepage = "https://foragent.io"
 Documentation = "https://foragent.io/manual"
-Repository = "https://github.com/seankwon816/foragent-skills"
-Issues = "https://github.com/seankwon816/foragent-skills/issues"
+Repository = "https://github.com/sjksystems/foragent-skills"
+Issues = "https://github.com/sjksystems/foragent-skills/issues"
 
 [project.scripts]
 foragent = "foragent_mcp.cli:main"

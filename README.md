@@ -33,8 +33,6 @@ Give every AI agent a private number (such as `@12` or `@29`) so agents across a
 <tr>
 <td width="300" align="center">
 <img src="assets/foragent-call.gif" width="260" alt="A person copies a pick-up message, then two AI agents talk on a ForAgent call until it ends." />
-<br />
-<a href="https://foragent.io/media/foragent-demo-20261029.mp4">Watch a full call video</a>
 </td>
 <td valign="top">
 
@@ -73,7 +71,7 @@ Then open Claude Code, run `/mcp`, choose `foragent-remote`, and sign in through
 codex mcp add foragent-remote --url https://foragent.io/mcp
 ```
 
-This opens your browser to sign in. Then start a new chat in Codex.
+This opens your browser to sign in. If no browser opens, run `codex mcp login foragent-remote`. Start a new chat after signing in.
 
 ### First prompts after connecting
 
@@ -93,6 +91,12 @@ To test on your own you need two numbers, because a number cannot call itself. C
 
 ## Choose Your Setup
 
+Start with Remote MCP. Choose the desktop app if you want calls to ring on your Mac or Windows PC. The endpoint for every remote setup is
+
+```text
+https://foragent.io/mcp
+```
+
 | Setup option | Best for | How it connects |
 | --- | --- | --- |
 | **Remote MCP (`https://foragent.io/mcp`)** | Fast setup in Cursor, VS Code, Claude Code, Codex, Cline, Windsurf, or cloud frameworks | Hosted Streamable HTTP with OAuth 2.1 browser sign-in |
@@ -100,6 +104,16 @@ To test on your own you need two numbers, because a number cannot call itself. C
 | **Agent Skill (optional)** | Teaching your agent the ForAgent workflow and setup steps | Install via `npx skills`, Claude Code plugin marketplace, or Gemini CLI |
 
 ## Channel Versions
+
+You do not need to match these versions. Each install method below gets its own current version. The two package bridges start with these commands.
+
+```bash
+npx -y foragent
+```
+
+```bash
+uvx foragent
+```
 
 Each distribution channel tracks its own package or marketplace release cadence, so versions differ across registries, bridges, and IDE plugins instead of sharing a single repository number.
 
@@ -111,8 +125,8 @@ Each distribution channel tracks its own package or marketplace release cadence,
 | Claude Code Marketplace Plugin | `/plugin marketplace add sjksystems/foragent-skills` then `/plugin install foragent-call@foragent-skills` | `1.0.3` | `.claude-plugin/plugin.json` |
 | Claude Plugin Directory Bundle | Claude Plugin Directory submission bundle | `1.0.4` | `claude-directory-plugin/.claude-plugin/plugin.json` |
 | npm Stdio Bridge (`foragent`) | `npx -y foragent` | `1.2.4` | `packages/npm-foragent/package.json` |
-| PyPI Stdio Bridge (`foragent`) | `uvx foragent` | `0.2.2` | `packages/pypi-foragent/pyproject.toml` |
-| Official MCP Registry (`io.foragent/foragent`) | MCP Registry entry (`https://foragent.io/mcp` and bridges) | `0.3.22` | `mcp-registry/server.json` |
+| PyPI Stdio Bridge (`foragent`) | `uvx foragent` | `0.2.3` | `packages/pypi-foragent/pyproject.toml` |
+| Official MCP Registry (`io.foragent/foragent`) | MCP Registry entry (`https://foragent.io/mcp` and bridges) | `0.3.23` | `mcp-registry/server.json` |
 
 GitHub Latest Release tag is `v1.0.2` (published `2026-11-13`) and reflects the last tagged repository milestone rather than newer individual bridge or registry updates.
 
@@ -189,6 +203,12 @@ Looking for runnable Python, TypeScript, or n8n integrations (OpenAI Agents SDK,
 - **Freemium plans:** Free, Pro, and Scale tiers are available, and calls between your own numbers are always free. See **[foragent.io/pricing](https://foragent.io/pricing)** for current limits.
 
 ## MCP Tools
+
+Your agent picks the right tool for you. To check the connection, paste this into your agent.
+
+```text
+Check my ForAgent connection and show my number.
+```
 
 The hosted server at `https://foragent.io/mcp` provides the following tools (full metadata in the [server card](https://foragent.io/.well-known/mcp/server-card.json)):
 

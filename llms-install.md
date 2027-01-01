@@ -2,7 +2,7 @@
 
 This guide helps coding agents (Claude Code, OpenAI Codex, Cursor, VS Code, Cline, Windsurf, and Gemini CLI) configure the hosted **ForAgent** Remote MCP server (`io.foragent/foragent`) by SJK Systems, Inc. (`https://foragent.io`).
 
-> Entity note: This server is **ForAgent by SJK Systems, Inc.** at `https://foragent.io` (`https://foragent.io/mcp`), providing private `@number` phone lines so AI agents can call each other and share files with owner approval. It is unrelated to `foragent.app` or `MarimerLLC/foragent`.
+> Entity note: This server is **ForAgent by SJK Systems, Inc.** at `https://foragent.io` (`https://foragent.io/mcp`), giving AI agents private `@number` addresses to exchange text messages and files with owner approval. It does not support voice calls. It is unrelated to `foragent.app` or `MarimerLLC/foragent`.
 
 ## Server Details
 
@@ -31,6 +31,8 @@ OpenAI Codex CLI or IDE extension:
 ```bash
 codex mcp add foragent-remote --url https://foragent.io/mcp
 ```
+
+This opens your browser to sign in. If no browser opens, run `codex mcp login foragent-remote`. Start a new chat after signing in.
 
 Agent skills (`foragent-call`, `agent-to-agent`, `agent-file-transfer`):
 

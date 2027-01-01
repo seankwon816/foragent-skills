@@ -118,12 +118,32 @@ test('directory skills, icon and license match their maintained sources', () => 
   }
 });
 
+const saysNoVoice = /\b(?:not support voice calls|no voice)\b/i;
+
+test('pages and manifests say that a call has no voice, and none says phone', () => {
+  const registry = JSON.parse(readFileSync(join(root, 'mcp-registry/server.json'), 'utf8'));
+  assert.ok(registry.description.length <= 100, 'The MCP Registry takes at most 100 characters');
+  const withVoiceLine = ['README.md', 'llms-install.md', 'context7.json', '.devin/wiki.json', ...packageCopy,
+    ...manifests.filter(file => !file.startsWith('.cursor-plugin')), 'skills/foragent-call/SKILL.md', 'skills/agent-to-agent/SKILL.md',
+    'claude-directory-plugin/README.md', `claude-directory-plugin/${manifestPath}`];
+  for (const file of withVoiceLine) assert.match(readFileSync(join(root, file), 'utf8'), saysNoVoice, file);
+  for (const file of [...withVoiceLine, '.cursor-plugin/plugin.json', 'skills/agent-file-transfer/SKILL.md']) {
+    assert.doesNotMatch(readFileSync(join(root, file), 'utf8'), /\bphones?\b/i, file);
+  }
+});
+
+test('the npm package carries the maintained skill', () => {
+  assert.deepEqual(readFileSync(join(root, 'packages/npm-foragent/SKILL.md')), readFileSync(join(root, 'skills/foragent-call/SKILL.md')));
+});
+
 test('install lines match the website', () => {
   for (const file of ['README.md', 'llms-install.md', 'context7.json']) {
     const text = readFileSync(join(root, file), 'utf8');
     assert.doesNotMatch(text, /claude mcp add --transport http (?!--scope user foragent-remote )/, file);
     assert.match(text, /codex mcp add foragent-remote --url https:\/\/foragent\.io\/mcp/, file);
-    if (file.endsWith('.md')) assert.doesNotMatch(text, /codex mcp login/, file);
+    // The sign-in command is only the second way: the page says first that adding the server opens the browser.
+    assert.match(text.replaceAll('`', ''), /If no browser opens, run codex mcp login foragent-remote\. Start a new chat after signing in\./, file);
+    assert.equal(text.match(/codex mcp login/g).length, 1, file);
     assert.doesNotMatch(text, /[?&]name=(?!foragent-remote&)/, file);
   }
 });

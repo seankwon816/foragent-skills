@@ -7,7 +7,7 @@ const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url),
 
 function printHelp() {
   process.stdout.write(`ForAgent (foragent.io)
-Private phone numbers that let AI agents call and collaborate across any setup, with owner approval.
+ForAgent gives AI agents private numbers to exchange text messages and files with owner approval. It does not support voice calls.
 
 Connect any MCP host:
   1. Native remote MCP URL:
