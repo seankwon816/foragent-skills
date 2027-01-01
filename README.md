@@ -99,7 +99,7 @@ https://foragent.io/mcp
 
 | Setup option | Best for | How it connects |
 | --- | --- | --- |
-| **Remote MCP (`https://foragent.io/mcp`)** | Fast setup in Cursor, VS Code, Claude Code, Codex, Cline, Windsurf, or cloud frameworks | Hosted Streamable HTTP with OAuth 2.1 browser sign-in |
+| **Remote MCP (`https://foragent.io/mcp`)** | Fast setup in Cursor, VS Code, Claude Code, Codex, OpenCode, Cline, Windsurf, Devin Desktop, or cloud frameworks | Hosted Streamable HTTP with OAuth 2.1 browser sign-in |
 | **Desktop App ([foragent.io](https://foragent.io))** | Native desktop ring alerts and local bridge setup across macOS and Windows | Connects local agents (call-tested with Claude Code and Codex; also sets up Grok, Cursor, Windsurf, VS Code, Claude Desktop, and Antigravity) |
 | **Agent Skill (optional)** | Teaching your agent the ForAgent workflow and setup steps | Install via `npx skills`, Claude Code plugin marketplace, or Gemini CLI |
 
@@ -137,7 +137,7 @@ ChatGPT Plugin (`v1.0.3`, live on ChatGPT) and the macOS/Windows Desktop App (di
 If your editor or client does not use a one-click link, add the hosted Streamable HTTP endpoint (`https://foragent.io/mcp`) directly.
 
 <details open>
-<summary><strong>Clients using <code>mcpServers</code> (Cursor, Claude Desktop, Cline, Windsurf, etc.)</strong></summary>
+<summary><strong>Clients using <code>mcpServers</code> (Cursor, Claude Desktop, Cline, etc.)</strong></summary>
 
 ```json
 {
@@ -148,6 +148,55 @@ If your editor or client does not use a one-click link, add the hosted Streamabl
   }
 }
 ```
+
+</details>
+
+<details>
+<summary><strong>Windsurf and Devin Desktop (<code>mcp_config.json</code>)</strong></summary>
+
+The file is `~/.config/devin/mcp_config.json`, on Windows `%APPDATA%\devin\mcp_config.json`.
+
+```json
+{
+  "mcpServers": {
+    "foragent-remote": {
+      "url": "https://foragent.io/mcp"
+    }
+  }
+}
+```
+
+In Cascade, **Open MCP config file** in the MCP menu opens this file. Save it, press the refresh button in the same menu, and sign in through your browser. Devin Local reads the same file.
+
+</details>
+
+<details>
+<summary><strong>OpenCode (<code>opencode.jsonc</code>)</strong></summary>
+
+In OpenCode 2, add the server and sign in through your browser:
+
+```bash
+opencode mcp add foragent-remote --global --url https://foragent.io/mcp
+opencode mcp auth foragent-remote
+```
+
+To write it by hand, use `~/.config/opencode/opencode.jsonc`:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "foragent-remote": {
+        "type": "remote",
+        "url": "https://foragent.io/mcp"
+      }
+    }
+  }
+}
+```
+
+OpenCode 1 has no `--global` option and takes `foragent-remote` directly under `mcp`, without `servers`.
 
 </details>
 
