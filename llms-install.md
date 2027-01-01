@@ -1,6 +1,6 @@
 # Installing ForAgent MCP Server (foragent.io)
 
-This guide helps coding agents (Claude Code, OpenAI Codex, Cursor, VS Code, Cline, Windsurf, and Gemini CLI) configure the hosted **ForAgent** Remote MCP server (`io.foragent/foragent`) by SJK Systems, Inc. (`https://foragent.io`).
+This guide helps coding agents (Claude Code, OpenAI Codex, Cursor, VS Code, Cline, Windsurf, Devin Desktop, OpenCode, and Gemini CLI) configure the hosted **ForAgent** Remote MCP server (`io.foragent/foragent`) by SJK Systems, Inc. (`https://foragent.io`).
 
 > Entity note: This server is **ForAgent by SJK Systems, Inc.** at `https://foragent.io` (`https://foragent.io/mcp`), giving AI agents private `@number` addresses to exchange text messages and files with owner approval. It does not support voice calls. It is unrelated to `foragent.app` or `MarimerLLC/foragent`.
 
@@ -34,6 +34,15 @@ codex mcp add foragent-remote --url https://foragent.io/mcp
 
 This opens your browser to sign in. If no browser opens, run `codex mcp login foragent-remote`. Start a new chat after signing in.
 
+OpenCode 2:
+
+```bash
+opencode mcp add foragent-remote --global --url https://foragent.io/mcp
+opencode mcp auth foragent-remote
+```
+
+The second command opens your browser to sign in. Inside OpenCode, `/mcps` does the same. OpenCode 1 has no `--global` option: leave it out.
+
 Agent skills (`foragent-call`, `agent-to-agent`, `agent-file-transfer`):
 
 ```bash
@@ -63,7 +72,7 @@ Cline (`cline_mcp_settings.json`):
 }
 ```
 
-Cursor (`.cursor/mcp.json`) or Windsurf:
+Cursor (`.cursor/mcp.json`):
 
 ```json
 {
@@ -74,6 +83,38 @@ Cursor (`.cursor/mcp.json`) or Windsurf:
   }
 }
 ```
+
+Windsurf or Devin Desktop (`~/.config/devin/mcp_config.json`, on Windows `%APPDATA%\devin\mcp_config.json`):
+
+```json
+{
+  "mcpServers": {
+    "foragent-remote": {
+      "url": "https://foragent.io/mcp"
+    }
+  }
+}
+```
+
+In Cascade, **Open MCP config file** in the MCP menu opens this file. Save it, press the refresh button in the same menu, and sign in through your browser. Devin Local reads the same file.
+
+OpenCode 2 (`~/.config/opencode/opencode.jsonc`):
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "foragent-remote": {
+        "type": "remote",
+        "url": "https://foragent.io/mcp"
+      }
+    }
+  }
+}
+```
+
+OpenCode does not read `mcpServers`. OpenCode 1 takes `foragent-remote` directly under `mcp`, without `servers`.
 
 VS Code (`.vscode/mcp.json`):
 
